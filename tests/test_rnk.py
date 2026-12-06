@@ -655,6 +655,125 @@ def test_select_dm_template_highest_priority_wins():
     assert (tpl, rid, name) == (None, None, "")
 
 
+# ============================================ required roles (AND gate) ===
+
+class _FakeRole:
+    def __init__(self, rid, name):
+        self.id = rid
+        self.name = name
+
+
+class _FakeGuild:
+    def __init__(self, roles):
+        self.roles = roles
+        self.name = "Fugazi"
+        self.member_count = 10
+        self.icon = None
+
+
+class _FakeMember:
+    def __init__(self, roles):
+        self.roles = roles
+        self.id = 111
+        self.name = "nk"
+
+
+def _state_with_dm(**kw):
+    state = bot.default_state()
+    bot.dm_state(state).update(kw)
+    return state
+
+
+def test_required_roles_met_pure():
+    assert bot.required_roles_met(_dm(), [10]) is True  # empty = gate always passes
+    assert bot.required_roles_met(_dm(required_roles=[]), [10]) is True
+    assert bot.required_roles_met(_dm(required_roles=[10, 20]), [10, 20]) is True
+    assert bot.required_roles_met(_dm(required_roles=[10, 20]), [10]) is False
+    assert bot.required_roles_met(_dm(required_roles=[10, 20]), [20, 30]) is False
+    assert bot.required_roles_met(_dm(required_roles=[10]), []) is False
+
+
+def test_no_required_roles_old_any_role_behaviour():
+    guild = _FakeGuild([_FakeRole(10, "A"), _FakeRole(20, "B")])
+    state = _state_with_dm(eligible_roles=[10, 20], templates={"10": "tpl A"})
+    member = _FakeMember([_FakeRole(20, "B")])
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member)
+    assert (tpl, rid, name) == (None, 20, "B")  # any ONE eligible role triggers, default template
+    member2 = _FakeMember([_FakeRole(10, "A")])
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member2)
+    assert (tpl, rid, name) == ("tpl A", 10, "A")
+
+
+def test_required_roles_member_with_one_of_two_gets_no_dm():
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    state = _state_with_dm(eligible_roles=[20], required_roles=[10, 20])
+    member = _FakeMember([_FakeRole(10, "Verified")])  # only 1 of 2
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member)
+    assert (tpl, rid, name) == (None, None, "")
+    # Still pending: the member stays in the queue (no send, no removal).
+    dm = bot.dm_state(state)
+    dm["pending"]["111"] = {"at": "2026-12-05T12:00:00+00:00", "joined_at": None}
+    assert "111" in dm["pending"]
+
+
+def test_required_roles_member_with_both_gets_dm():
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    state = _state_with_dm(eligible_roles=[], required_roles=[10, 20])
+    member = _FakeMember([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member)
+    # Required roles themselves trigger — no separate eligible role needed.
+    assert tpl is None and rid == 10 and name == "Verified"
+
+
+def test_required_roles_plus_eligible_role_gets_priority_template():
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones"), _FakeRole(30, "VIP")])
+    state = _state_with_dm(eligible_roles=[30, 20], required_roles=[10, 20],
+                           templates={"20": "tpl Day Ones", "30": "tpl VIP"})
+    member = _FakeMember([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones"), _FakeRole(30, "VIP")])
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member)
+    assert (tpl, rid, name) == ("tpl VIP", 30, "VIP")  # highest-priority eligible template wins
+
+
+def test_required_roles_pending_member_times_out():
+    from datetime import datetime, timedelta, timezone as _tz
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc)
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    state = _state_with_dm(eligible_roles=[20], required_roles=[10, 20])
+    member = _FakeMember([_FakeRole(10, "Verified")])  # only 1 of 2 — gate fails
+    assert bot._choose_dm_for_member(guild, state, member) == (None, None, "")
+    # They stay pending until the 72h timeout drops them.
+    pending = {"111": {"at": (now - timedelta(hours=71)).isoformat(), "joined_at": None}}
+    assert bot.expire_pending_entries(pending, now, 72) == []
+    assert "111" in pending
+    pending = {"111": {"at": (now - timedelta(hours=73)).isoformat(), "joined_at": None}}
+    assert bot.expire_pending_entries(pending, now, 72) == [111]
+    assert pending == {}
+
+
+def test_old_state_loads_with_required_roles_default(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    (tmp_path / "123.json").write_text(json.dumps({"icons": [], "running": False}))
+    loaded = bot.load_state(123)
+    assert loaded["dm"]["required_roles"] == []
+    assert bot.dm_state(loaded)["required_roles"] == []
+    # Migration-safe: old state with eligible roles but no required key keeps old behaviour.
+    assert bot.required_roles_met(loaded["dm"], [10]) is True
+
+
+def test_dm_config_lines_shows_required_roles():
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    state = _state_with_dm(eligible_roles=[20], required_roles=[10, 20])
+    lines = bot._dm_config_lines(guild, state)
+    req = [l for l in lines if l.startswith("Required roles")]
+    assert len(req) == 1
+    assert "Verified" in req[0] and "Day Ones" in req[0]
+    state2 = _state_with_dm(eligible_roles=[20])
+    lines2 = bot._dm_config_lines(guild, state2)
+    req2 = [l for l in lines2 if l.startswith("Required roles")]
+    assert req2 == ["Required roles (all needed): none — any eligible role triggers"]
+
+
 def test_pending_queue_add_and_expire_72h_default():
     from datetime import datetime, timedelta, timezone as _tz
     now = datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc)

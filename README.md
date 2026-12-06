@@ -129,6 +129,7 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 
 **Setup in 2 minutes — run `/dmsetup` (or `,dmsetup`):**
 1. **Pick roles** — multi-select dropdown, up to 25. These are the DM-eligible roles.
+1b. **Required roles** — multi-select dropdown, up to 5. A member must have **ALL** of these before the DM sends (AND logic, not any-one). Leave it empty and any eligible role triggers, as before. Use **"Clear required roles"** to remove the gate.
 2. **Priority** — first in the list = highest priority. If a member has several eligible roles, they get the highest-priority one's template.
 3. **Template** — write/edit a template per role, plus the default. Your existing `/welcome dm` message *is* the default template.
 4. **Timeout** — how long a pending entry lives (default 72h).
@@ -137,7 +138,9 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 
 There's also a **"Set network name"** button in the same setup flow.
 
-**How it works:** join → pending queue (bots skipped) → eligible role appears → DM sent (at least 1 second apart, 429s respected). **Sent once, ever:** a member who already got a DM never gets a second one, even if they leave/rejoin or gain another role. If the bot restarts mid-queue, it resumes on startup: expired entries are dropped, members who already have an eligible role get queued again. If an eligible role is deleted, it's removed from config and the admin is told in the log channel. If the bot loses permissions or config is invalid, sending pauses and a warning goes to the log channel instead of failing silently. DMs closed/blocked (403) are logged as "DMs closed" and never retried. Members who left before sending are never DM'd (checked first). `@everyone`/`@here` in a template become plain text, with a warning to the admin. Templates never auto-add links.
+**Required roles — example:** set required roles to `@Verified` and `@Day Ones`. A member who only has `@Verified` stays pending — no DM. Once they also get `@Day Ones`, the DM sends. If they have both required roles but no eligible role, the required roles themselves trigger the DM (with the default template). If they also have an eligible role, that role's template wins by priority. You can also manage required roles without the setup flow: `/dmrequired add @Verified` and `/dmrequired add @Day Ones` (or `,dmrequired add @Verified`).
+
+**How it works:** join → pending queue (bots skipped) → eligible role appears → DM sent (at least 1 second apart, 429s respected). If required roles are set, the DM waits until the member has **ALL** of them — a member with only some stays pending until they get the rest or the timeout expires. **Sent once, ever:** a member who already got a DM never gets a second one, even if they leave/rejoin or gain another role. If the bot restarts mid-queue, it resumes on startup: expired entries are dropped, members who already have an eligible role get queued again. If an eligible role is deleted, it's removed from config and the admin is told in the log channel. If the bot loses permissions or config is invalid, sending pauses and a warning goes to the log channel instead of failing silently. DMs closed/blocked (403) are logged as "DMs closed" and never retried. Members who left before sending are never DM'd (checked first). `@everyone`/`@here` in a template become plain text, with a warning to the admin. Templates never auto-add links.
 
 **Placeholders:** `{user}` `{name}` `{server}` `{members}` `{memberCount}` `{role}` `{joinedAt}` `{partner}` — plus the old `{name}`/`{members}`/`{partner}` still work.
 
@@ -149,6 +152,7 @@ There's also a **"Set network name"** button in the same setup flow.
 |---|---|
 | `/dmsetup` | Interactive setup flow (above) |
 | `/dmroles add @role` / `remove` / `list` | Quick role edits (slash subcommands, or `,dmroles add @role`) |
+| `/dmrequired add @role` / `remove` / `list` | Required roles — member must have ALL of them before the DM sends (max 5, or `,dmrequired add @role`) |
 | `/dmtemplate [@role] <message>` | Set a template directly (no role = default) |
 | `/dmpriority [Role A, Role B]` | Show/set priority order |
 | `/dmtest @user` | Send a test DM using the template they'd get; reports delivered/failed |
@@ -214,8 +218,9 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Manage Server for changes; anyone for list/status/help |
 | `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network | Manage Server / DM admin for sharedroles |
 | `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Manage Server for changes |
-| `/dmsetup` | Role-gated DM setup flow (roles, priority, templates, timeout, log channel, network name, preview) | DM admin |
+| `/dmsetup` | Role-gated DM setup flow (roles, required roles, priority, templates, timeout, log channel, network name, preview) | DM admin |
 | `/dmroles add` / `remove` / `list` | Eligible roles | DM admin |
+| `/dmrequired add` / `remove` / `list` | Required roles (member needs ALL of them) | DM admin |
 | `/dmtemplate [@role] <message>` | Set a template | DM admin |
 | `/dmpriority [order]` | Priority order | DM admin |
 | `/dmtest @user` | Test DM | DM admin |
@@ -245,6 +250,7 @@ Manual (live, needs a test server + the bot invited):
 2. **Join without one** — member joins with no eligible role → no DM, pending entry appears in `/dmstats`.
 3. **Role added later** — give the pending member an eligible role → DM arrives, once.
 4. **Multiple eligible roles with priority** — member has two eligible roles → highest-priority template wins.
+4b. **Required roles** — set required roles `@Verified` + `@Day Ones`: member with only `@Verified` → no DM, stays pending; give them `@Day Ones` → DM arrives. Member with both required roles but no eligible role → DM arrives with the default template. Pending member who never gets the second role → entry expires after the timeout.
 5. **DMs closed** — member with DMs closed → no DM, "DMs closed" in the log channel, counted as failed.
 6. **Bot restart mid-queue** — restart with pending members → expired entries dropped, members with an eligible role still get their DM, nobody gets a second one.
 7. **Timeout expiry** — pending entry older than the timeout (set a short one to test) → expires, counted in `/dmstats`.
@@ -260,4 +266,4 @@ pip install -r requirements.txt pytest
 python -m pytest tests/ -v
 ```
 
-No token or network needed — 79 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup), and broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation).
+No token or network needed — 87 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), and broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation).

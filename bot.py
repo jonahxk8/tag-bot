@@ -302,6 +302,7 @@ def render_dm_template(template, user_mention, username, server_name,
 
 DM_DEFAULT_TIMEOUT_HOURS = 72
 DM_MAX_ROLES = 25
+DM_MAX_REQUIRED_ROLES = 5
 DM_MAX_TIMEOUT_HOURS = 720
 DM_MIN_TIMEOUT_HOURS = 1
 BROADCAST_MAX_MEMBERS = 500
@@ -347,6 +348,17 @@ def select_dm_template(dm: dict, member_role_ids, role_names: dict = None):
             tpl = templates.get(str(role_id))
             return (tpl, int(role_id), role_names.get(int(role_id), ""))
     return (None, None, "")
+
+
+def required_roles_met(dm: dict, member_role_ids) -> bool:
+    """AND gate for role-gated DMs: True when the member has EVERY role
+    in dm['required_roles']. Empty required list = gate always passes
+    (old any-eligible-role behaviour)."""
+    required = (dm or {}).get("required_roles") or []
+    if not required:
+        return True
+    member_set = set(int(r) for r in (member_role_ids or []))
+    return all(int(r) in member_set for r in required)
 
 
 def shared_eligible_role_ids(local_eligible, local_roles, partner_eligible,
@@ -649,6 +661,7 @@ def default_dm_state() -> dict:
     return {
         "paused": False,              # /dmpause stops sending, keeps config
         "eligible_roles": [],         # role IDs, in priority order (first = highest)
+        "required_roles": [],         # role IDs — member must have ALL of them before the DM sends (empty = any eligible role triggers)
         "templates": {},              # str(role_id) -> template; "default" key optional
         "pending_timeout_hours": DM_DEFAULT_TIMEOUT_HOURS,
         "log_channel_id": None,       # None = fall back to top-level log_channel_id
@@ -1163,7 +1176,7 @@ async def icon_help(interaction: discord.Interaction):
                 ("Network", "`/network link <invite link or server ID>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
-                ("Role-gated DMs", "`/dmsetup` — pick roles, templates, timeout, log channel, network name", False),
+                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name", False),
                 ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
@@ -1651,28 +1664,42 @@ def _role_names_map(guild) -> dict:
 
 def _choose_dm_for_member(guild, state, member):
     """(template, role_id, role_name) for a member, or (None, None, '')
-    if they have no eligible role. Template None = default template."""
+    if they have no eligible role / haven't met the required roles.
+    Template None = default template. If required_roles is set, the
+    member must have ALL of them first; once they do, the required
+    roles themselves trigger the DM even with no eligible role — the
+    highest-priority eligible role still picks the template when
+    present, otherwise the first required role is the trigger."""
     dm = dm_state(state)
     effective = _effective_eligible_ids(guild, state)
     # select_dm_template works on the stored list; for shared roles use
     # the effective list as the priority order.
     dm_view = {"eligible_roles": effective, "templates": dm.get("templates") or {}}
     member_roles = [int(r.id) for r in getattr(member, "roles", [])]
+    if not required_roles_met(dm, member_roles):
+        return (None, None, "")
     tpl, role_id, role_name = select_dm_template(
         dm_view, member_roles, _role_names_map(guild))
-    if role_id is not None and tpl is None:
+    if role_id is not None:
         # Shared role from the partner: try the partner's template for
         # the same role name, else fall back to this server's default.
-        partner_guild = _partner_guild(state)
-        if partner_guild is not None:
-            partner_state = load_state(partner_guild.id)
-            partner_dm = dm_state(partner_state)
-            for pid in (partner_dm.get("eligible_roles") or []):
-                prole = partner_guild.get_role(int(pid))
-                if prole and prole.name == role_name:
-                    tpl = (partner_dm.get("templates") or {}).get(str(pid))
-                    break
-    return tpl, role_id, role_name
+        if tpl is None:
+            partner_guild = _partner_guild(state)
+            if partner_guild is not None:
+                partner_state = load_state(partner_guild.id)
+                partner_dm = dm_state(partner_state)
+                for pid in (partner_dm.get("eligible_roles") or []):
+                    prole = partner_guild.get_role(int(pid))
+                    if prole and prole.name == role_name:
+                        tpl = (partner_dm.get("templates") or {}).get(str(pid))
+                        break
+        return tpl, role_id, role_name
+    # Gate met but no eligible role: required roles are the trigger.
+    required = [int(r) for r in (dm.get("required_roles") or [])]
+    if required:
+        names = _role_names_map(guild)
+        return (None, required[0], names.get(required[0], ""))
+    return (None, None, "")
 
 
 def _render_gated_dm(guild, state, member, template, role_name, partner_name):
@@ -1800,7 +1827,7 @@ async def _resume_pending_for_guild(guild):
     already have an eligible role and queue their DM."""
     state = load_state(guild.id)
     dm = dm_state(state)
-    if not (dm.get("eligible_roles") or []):
+    if not (dm.get("eligible_roles") or dm.get("required_roles")):
         return
     expired = _expire_pending_for_guild(guild, state)
     if expired:
@@ -1823,9 +1850,10 @@ async def _resume_pending_for_guild(guild):
 @client.event
 async def on_member_join(member: discord.Member):
     """Role-gated DMs (Option A pending queue) + legacy welcome DMs.
-    Bots are skipped. If DM-eligible roles are configured, the member
-    goes into the pending queue; if they already have an eligible role
-    they get the DM right away (via the queue). Otherwise, if the legacy
+    Bots are skipped. If DM-eligible roles (or required roles) are
+    configured, the member goes into the pending queue; if they already
+    have an eligible role (and meet the required roles, if set) they get
+    the DM right away (via the queue). Otherwise, if the legacy
     /welcome dm system is on, they get that DM immediately as before.
     Never crashes, never DMs twice."""
     if member.bot:
@@ -1833,7 +1861,7 @@ async def on_member_join(member: discord.Member):
     guild = member.guild
     state = load_state(guild.id)
     dm = dm_state(state)
-    if dm.get("eligible_roles"):
+    if dm.get("eligible_roles") or dm.get("required_roles"):
         if has_received_dm(dm.get("sent") or {}, member.id):
             return
         now = datetime.now(timezone.utc)
@@ -1876,13 +1904,14 @@ async def on_member_join(member: discord.Member):
 
 @client.event
 async def on_member_update(before: discord.Member, after: discord.Member):
-    """When an eligible role appears, send the DM (sent-once dedup)."""
+    """When an eligible role appears (and required roles, if set, are
+    all met), send the DM (sent-once dedup)."""
     if after.bot:
         return
     guild = after.guild
     state = load_state(guild.id)
     dm = dm_state(state)
-    if not (dm.get("eligible_roles") or []):
+    if not (dm.get("eligible_roles") or dm.get("required_roles")):
         return
     if dm.get("paused"):
         return
@@ -1907,14 +1936,16 @@ async def on_guild_role_delete(role: discord.Role):
     guild = role.guild
     state = load_state(guild.id)
     dm = dm_state(state)
-    if int(role.id) not in [int(r) for r in (dm.get("eligible_roles") or [])]:
+    if int(role.id) not in [int(r) for r in (dm.get("eligible_roles") or [])] and \
+            int(role.id) not in [int(r) for r in (dm.get("required_roles") or [])]:
         return
     dm["eligible_roles"] = [r for r in dm["eligible_roles"] if int(r) != int(role.id)]
+    dm["required_roles"] = [r for r in (dm.get("required_roles") or []) if int(r) != int(role.id)]
     (dm.get("templates") or {}).pop(str(role.id), None)
     save_state(guild.id, state)
     await _log_dm(guild, state, "Eligible role deleted",
                   f"Role **{role.name}** was deleted, so it was removed from "
-                  "the welcome-DM eligible roles.", AMBER)
+                  "the welcome-DM eligible / required roles.", AMBER)
 
 
 @client.event
@@ -1973,11 +2004,13 @@ def _dm_config_lines(guild, state) -> list:
     dm = dm_state(state)
     names = _role_names_map(guild)
     roles = [f"<@&{r}> ({names.get(int(r), '?')})" for r in dm.get("eligible_roles") or []]
+    required = [f"<@&{r}> ({names.get(int(r), '?')})" for r in dm.get("required_roles") or []]
     templates = dm.get("templates") or {}
     default_tpl = templates.get("default") or _default_dm_template(state, _partner_name(state))
     lines = [
         f"Paused: {'yes' if dm.get('paused') else 'no'}",
         f"Eligible roles ({len(roles)}): " + (", ".join(roles) if roles else "none set"),
+        f"Required roles (all needed): " + (", ".join(required) if required else "none — any eligible role triggers"),
         f"Priority: first listed = highest priority",
         f"Timeout: {dm.get('pending_timeout_hours')}h",
         f"Log channel: <#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "Log channel: not set (falls back to icon log channel)",
@@ -2029,10 +2062,11 @@ class _TemplateModal(discord.ui.Modal):
 
 class DmSetupView(discord.ui.View):
     """Interactive /dmsetup flow. 5-minute timeout, ephemeral replies.
-    Steps: (1) pick eligible roles, (2) priority, (3) templates,
-    (4) timeout, (5) log channel, (6) preview + confirm. Also includes
-    a 'Set network name' step — the network name is used in the
-    network status title, announce embeds, and the join-DM footer."""
+    Steps: (1) pick eligible roles, (1b) required roles (AND gate),
+    (2) priority, (3) templates, (4) timeout, (5) log channel,
+    (6) preview + confirm. Also includes a 'Set network name' step —
+    the network name is used in the network status title, announce
+    embeds, and the join-DM footer."""
     def __init__(self, guild):
         super().__init__(timeout=300)
         self.guild = guild
@@ -2051,6 +2085,24 @@ class DmSetupView(discord.ui.View):
         dm["eligible_roles"] = [r for r in dm.get("eligible_roles") or [] if r in chosen] + \
             [r for r in chosen if r not in (dm.get("eligible_roles") or [])]
         dm["eligible_roles"] = dm["eligible_roles"][:DM_MAX_ROLES]
+        save_state(interaction.guild_id, state)
+        await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="1b) Required roles — member needs ALL of them (up to 5)",
+                       min_values=0, max_values=5)
+    async def pick_required_roles(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
+        state = load_state(interaction.guild_id)
+        dm = dm_state(state)
+        # Empty selection clears the gate (back to any-eligible-role).
+        dm["required_roles"] = [int(r.id) for r in select.values][:DM_MAX_REQUIRED_ROLES]
+        save_state(interaction.guild_id, state)
+        await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
+
+    @discord.ui.button(label="Clear required roles", style=discord.ButtonStyle.secondary)
+    async def clear_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(interaction.guild_id)
+        dm = dm_state(state)
+        dm["required_roles"] = []
         save_state(interaction.guild_id, state)
         await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
 
@@ -2316,6 +2368,99 @@ async def dmroles_list_prefix(ctx: commands.Context):
     names = _role_names_map(ctx.guild)
     lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("eligible_roles") or [])]
     await ctx.send(embed=rnk_status("DM-eligible roles", "\n".join(lines) or "None set.", user=ctx.author))
+
+
+# ----------------------------------------------------- slash: dmrequired ---
+
+dmrequired_group = app_commands.Group(name="dmrequired", description="Manage roles a member must ALL have before the welcome DM sends")
+
+
+@dmrequired_group.command(name="add", description="Add a role to the required list (member needs ALL required roles)")
+@app_commands.describe(role="Role the member must have before the welcome DM sends")
+@_slash_dm_admin()
+async def dmrequired_add_slash(interaction: discord.Interaction, role: discord.Role):
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    if int(role.id) in [int(r) for r in dm.get("required_roles") or []]:
+        await interaction.response.send_message(embed=rnk_info("Already required", f"{role.mention} is already a required role.", user=interaction.user), ephemeral=True)
+        return
+    if len(dm.get("required_roles") or []) >= DM_MAX_REQUIRED_ROLES:
+        await interaction.response.send_message(embed=rnk_error("Role limit reached", f"Max {DM_MAX_REQUIRED_ROLES} required roles.", user=interaction.user), ephemeral=True)
+        return
+    dm["required_roles"].append(int(role.id))
+    save_state(interaction.guild_id, state)
+    await interaction.response.send_message(embed=rnk_success("Required role added", f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.", user=interaction.user), ephemeral=True)
+
+
+@dmrequired_group.command(name="remove", description="Remove a role from the required list")
+@app_commands.describe(role="Role to stop requiring before the welcome DM")
+@_slash_dm_admin()
+async def dmrequired_remove_slash(interaction: discord.Interaction, role: discord.Role):
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    if int(role.id) not in [int(r) for r in dm.get("required_roles") or []]:
+        await interaction.response.send_message(embed=rnk_error("Not required", f"{role.mention} isn't a required role.", user=interaction.user), ephemeral=True)
+        return
+    dm["required_roles"] = [r for r in dm["required_roles"] if int(r) != int(role.id)]
+    save_state(interaction.guild_id, state)
+    await interaction.response.send_message(embed=rnk_success("Required role removed", f"{role.mention} is no longer required for the welcome DM.", user=interaction.user), ephemeral=True)
+
+
+@dmrequired_group.command(name="list", description="List required roles — the member must have ALL of them")
+async def dmrequired_list_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    names = _role_names_map(interaction.guild)
+    if not dm.get("required_roles"):
+        await interaction.response.send_message(embed=rnk_info("No required roles", "No required roles set — any eligible role triggers the DM. Run /dmsetup or /dmrequired add.", user=interaction.user), ephemeral=True)
+        return
+    lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm["required_roles"])]
+    await interaction.response.send_message(embed=rnk_status("DM-required roles (all needed)", "\n".join(lines), user=interaction.user), ephemeral=True)
+
+
+tree.add_command(dmrequired_group)
+
+
+@client.group(name="dmrequired", invoke_without_command=True)
+@_prefix_dm_admin()
+async def dmrequired_prefix(ctx: commands.Context):
+    await ctx.send(embed=rnk_info("dmrequired", "Usage: `,dmrequired add @role` / `,dmrequired remove @role` / `,dmrequired list`", user=ctx.author))
+
+
+@dmrequired_prefix.command(name="add")
+@_prefix_dm_admin()
+async def dmrequired_add_prefix(ctx: commands.Context, role: discord.Role):
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    if int(role.id) in [int(r) for r in dm.get("required_roles") or []]:
+        await ctx.send(embed=rnk_info("Already required", f"{role.mention} is already a required role.", user=ctx.author))
+        return
+    if len(dm.get("required_roles") or []) >= DM_MAX_REQUIRED_ROLES:
+        await ctx.send(embed=rnk_error("Role limit reached", f"Max {DM_MAX_REQUIRED_ROLES} required roles.", user=ctx.author))
+        return
+    dm["required_roles"].append(int(role.id))
+    save_state(ctx.guild.id, state)
+    await ctx.send(embed=rnk_success("Required role added", f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.", user=ctx.author))
+
+
+@dmrequired_prefix.command(name="remove")
+@_prefix_dm_admin()
+async def dmrequired_remove_prefix(ctx: commands.Context, role: discord.Role):
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    dm["required_roles"] = [r for r in dm.get("required_roles") or [] if int(r) != int(role.id)]
+    save_state(ctx.guild.id, state)
+    await ctx.send(embed=rnk_success("Required role removed", f"{role.mention} is no longer required for the welcome DM.", user=ctx.author))
+
+
+@dmrequired_prefix.command(name="list")
+@_prefix_dm_admin()
+async def dmrequired_list_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    names = _role_names_map(ctx.guild)
+    lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("required_roles") or [])]
+    await ctx.send(embed=rnk_status("DM-required roles (all needed)", "\n".join(lines) or "None set — any eligible role triggers the DM.", user=ctx.author))
 
 
 # ----------------------------------------------------- slash: dmtemplate ---
@@ -3085,7 +3230,7 @@ async def help_prefix(ctx: commands.Context):
                 ("Network", "`/network link <invite link or server ID>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
-                ("Role-gated DMs", "`/dmsetup` — pick roles, templates, timeout, log channel, network name", False),
+                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name", False),
                 ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
