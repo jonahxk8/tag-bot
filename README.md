@@ -130,7 +130,7 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 **The idea:** a new member only gets a welcome DM when they pick (gain) one of your chosen roles. Until then they sit in a pending queue (default **72 hours**, then the entry expires).
 
 **Setup in 2 minutes — run `/dmsetup` (or `,dmsetup`):** a short status (roles, message, timeout, sent/pending) plus 3 steps and confirm — every old option is still there, just grouped:
-1. **Roles** — one screen: pick the DM-eligible roles (multi-select, up to 25) **and** the required roles (second multi-select, up to 5 — a member must have **ALL** of these before the DM sends; leave it empty and any eligible role triggers, as before; **"Clear required roles"** removes the gate). **"Priority order"** is on this screen too — first in the list = highest priority, so if a member has several eligible roles they get the highest-priority one's template.
+1. **Roles** — one screen: pick the DM-eligible roles (multi-select, up to 25) **and** the required roles (second multi-select, up to 5 — a member must have **ALL** of these before the DM sends; leave it empty and any eligible role triggers, as before; **"Clear required roles"** removes the gate). To **remove** eligible roles, tick them in the **"Remove roles"** dropdown (it lists only the roles that are currently eligible) or tap **"Clear all eligible"** to drop them all — removing a role also drops it from the required roles and deletes its per-role template, so nothing stale is left behind, and removing the last eligible role turns the DM system off cleanly (nobody gets a DM). **"Priority order"** is on this screen too — first in the list = highest priority, so if a member has several eligible roles they get the highest-priority one's template.
 2. **Message** — one screen: write/edit a template per role, plus the default (your existing `/welcome dm` message *is* the default template), and the DM footer.
 3. **Settings** — one screen: pending timeout (default 72h), log channel (where "DMs closed" / role-deleted / expiry notes go), and network name. The current values are already filled in, so skip this step if they look right.
 4. **Preview & confirm** — see the DM rendered for you, tap **Confirm — go live**.
@@ -169,11 +169,32 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 ```
 
 - **Confirm first:** nothing sends until you tap **Confirm** on an ephemeral embed showing exactly how many members will be targeted (after filtering), how many batches, estimated time, and the flagging warning. **Cancel** discards it.
+- **Two-person approval:** after you confirm, the bot DMs the *other* owner (Elijah or the server owner — whichever one didn't start it) with the full details and **Approve** / **Deny** buttons. Nothing sends until they tap **Approve**. Deny, no answer in 10 minutes, or undeliverable DM = cancelled, nothing sent. If Elijah *is* the server owner, there's no second person, so the confirm step alone is enough. See "Two-person approval" below.
 - **Targeting:** all non-bot members by default; optional `[role]` limits it to that role. Bots are skipped. Members with closed DMs are skipped and counted as failed.
 - **Limits:** cap **500 members** per broadcast (split by role if more). Defaults: batch **10**, delay **60s** between batches, ~**2s** between sends inside a batch. `batch_size` 1–25, `delay_seconds` 30–300. On 429, the queue respects `retry_after` and pauses.
 - **Progress:** live summary per batch in the log channel (sent / failed / remaining, batch X of Y), plus a final summary — not one message per user.
 - **Controls:** `/dmallstatus` (progress), `/dmallcancel` (cancels it; sent records kept), `/dmallresume` (resumes the same broadcast from where it stopped — already-sent members are never re-DM'd, via stored broadcast ID + sent user IDs).
 - **Who:** bot owner **or** server owner only — same as every other rnk command. Prefix: `,dmall <message>`, `,dmall status`, `,dmall cancel`, `,dmall resume`.
+
+## Two-person approval (dangerous actions)
+
+Dangerous actions need **both** authorized people to agree — Elijah (the bot owner) **and** the server owner. One of them starts it, the bot DMs the other one, and nothing runs until the other one taps **Approve**.
+
+**What's gated:**
+- **`/dmall` (mass DM)** — every broadcast, after the normal confirm step. The approval DM shows who started it, which server, the exact message, how many members it reaches, batches and estimated time.
+- **`/network announce` — only when the message mentions `@everyone` or `@here`.** A plain announcement posts as before, no approval needed. A pinging announcement waits for the other owner's approval first, then posts in both servers.
+
+**How it works:**
+1. You run the command and confirm as usual. Nothing sends yet.
+2. The bot DMs the other approver with the full details and **Approve** / **Deny** buttons. Only that person can tap them — not you, not anyone else.
+3. **Approve** → it runs (broadcast starts in batches / announcement posts in both servers). **Deny** → cancelled, nothing sent, and you're told it was denied.
+4. **Expiry:** no answer in **10 minutes** → the request expires, nothing sends, and you're told. The approval DM can also just time out on its own.
+5. **DMs closed:** if the other approver's DMs are closed (or the approval DM can't be delivered at all), the action is cancelled and you're told plainly that the approval DM couldn't be delivered.
+6. **Same person:** if Elijah *is* the server owner, there's no second person — the normal confirm step alone is enough, no DM.
+7. **Restarts:** pending approvals are stored per server and expire — a bot restart marks any still-pending approval expired, so a stale approval can never run later on its own.
+8. **Logging:** the request, approval, denial, expiry, and failed delivery are all logged to the log channel, and the initiator gets a DM with the outcome.
+
+**Not gated:** icon rotation, `/dmsetup`, templates, status commands, and one-person welcome DMs — only the two dangerous actions above. `/dmallresume` resumes a broadcast that was already approved, so it doesn't ask again.
 
 ## JSON file format (`data/<guild_id>.json`)
 
@@ -201,19 +222,23 @@ One file per guild — everything is scoped per guild, never leaks across server
     "broadcasts": {"bc1": {"message": "...", "role_id": null, "batch_size": 10, "delay_seconds": 60,
                             "targets": [1, 2], "sent": [1], "failed": {}, "status": "done",
                             "created_at": "...", "created_by": 555}},
-    "broadcast_counter": 1
+    "broadcast_counter": 1,
+    "pending_approvals": {"ap1": {"kind": "dmall", "status": "pending", "initiator_id": 555,
+                                  "approver_id": 666, "payload": {"message": "...", "targets": [1, 2]},
+                                  "created_at": "...", "expires_at": "...", "decided_at": null}},
+    "approval_counter": 1
   }
 }
 ```
 
-Only IDs, role IDs and timestamps are stored — never DM message content beyond templates/config. `sent` is the sent-once record; `pending` is the queue; `events` (capped at 1000) feeds `/dmstats`; `broadcasts` stores the message + target/sent lists so a resume never re-DMs anyone.
+Only IDs, role IDs and timestamps are stored — never DM message content beyond templates/config. `sent` is the sent-once record; `pending` is the queue; `events` (capped at 1000) feeds `/dmstats`; `broadcasts` stores the message + target/sent lists so a resume never re-DMs anyone; `pending_approvals` stores two-person approval requests (status pending/approved/denied/expired/cancelled) — an action only ever runs from an `approved` record.
 
 ## Command cheat-sheet
 
 | Command | What it does | Who can use it |
 |---|---|---|
 | `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Bot owner + server owner |
-| `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network | Bot owner + server owner |
+| `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network (`announce` needs the other owner's approval if it mentions @everyone/@here) | Bot owner + server owner |
 | `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Bot owner + server owner |
 | `/dmsetup` | Role-gated DM setup flow — 3 steps + confirm (1 Roles, 2 Message, 3 Settings) | Bot owner + server owner |
 | `/dmroles add` / `remove` / `list` | Eligible roles | Bot owner + server owner |
@@ -227,7 +252,7 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/dmconfig` | Config summary | Bot owner + server owner |
 | `/dmadminrole [@role]` | DM admin role (no longer grants access on its own) | Bot owner + server owner |
 | `/dmfooter [text]` | Custom DM footer | Bot owner + server owner |
-| `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first) | Bot owner + server owner |
+| `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first, then the other owner approves it in DM) | Bot owner + server owner |
 | `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls | Bot owner + server owner |
 
 Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …).
@@ -255,6 +280,7 @@ Manual (live, needs a test server + the bot invited):
 9. **Mass DM** — `/dmall` to a small role → confirm embed shows the count/batches/ETA → Confirm → members get it in batches; `/dmallstatus` shows progress; `/dmallcancel` then `/dmallresume` sends only the remainder.
 10. **Network name** — `/network name My Net` (or the `/dmsetup` button) → `/network status` title, announce embeds, and the join-DM footer all show `My Net`; `clear` goes back to `Server A × Server B`.
 11. **Embeds** — every embed (success, error, warning, announce, DM) shows the invisible `#2B2D31` bar on dark mode.
+12. **Two-person approval** — with two different approvers (Elijah + a different server owner): `/dmall` → confirm → the other owner gets a DM → Approve → members get it; Deny (or no answer in 10 min) → nothing sends. Same test for `/network announce` with `@everyone` in it. If Elijah owns the server, the confirm step alone sends it. Close the other approver's DMs → the action is cancelled with a clear message.
 
 ## Run the tests
 

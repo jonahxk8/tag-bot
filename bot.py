@@ -1584,6 +1584,36 @@ async def network_channel(interaction: discord.Interaction, channel: discord.Tex
             user=interaction.user), ephemeral=True)
 
 
+async def _post_announce(guild, state, message: str, here):
+    """Post the announce embed here + in the partner server.
+    Returns (where, error): where lists where it landed; error is None
+    on full success, else a short explanation (it may have posted here
+    already). Shared by /network announce and approved announcements."""
+    partner_guild = _partner_guild(state)
+    where = []
+    announce_embed = build_announce_embed(
+        _network_name(state, guild.name), message, guild.name)
+    try:
+        await here.send(embed=announce_embed)
+        where.append(f"here in {here.mention}")
+    except discord.DiscordException:
+        return where, "couldn't post here"
+    if partner_guild is None:
+        return where, "no partner linked"
+    partner_state = load_state(partner_guild.id)
+    target = _network_target_channel(partner_guild, partner_state)
+    if target is None:
+        return where, (f"couldn't find any channel I can send in over in "
+                       f"**{partner_guild.name}**")
+    try:
+        await target.send(embed=announce_embed)
+        where.append(f"in **{partner_guild.name}** ({target.mention})")
+    except discord.DiscordException:
+        return where, (f"couldn't post in **{partner_guild.name}** — "
+                       "check my permissions there")
+    return where, None
+
+
 @network.command(name="announce", description="Post a message here and in the partner server")
 @app_commands.describe(message="The message to post in both servers",
                        channel="Channel to post in here — defaults to this channel")
@@ -1600,34 +1630,40 @@ async def network_announce(interaction: discord.Interaction, message: str,
             user=interaction.user), ephemeral=True)
         return
     here = channel or interaction.channel
-    where = []
-    announce_embed = build_announce_embed(
-        _network_name(state, interaction.guild.name), message, interaction.guild.name)
-    try:
-        await here.send(embed=announce_embed)
-        where.append(f"here in {here.mention}")
-    except discord.DiscordException:
+    if contains_ping(message) and needs_second_approval(interaction.guild, interaction.user.id):
+        # Pinging @everyone/@here in both servers is a dangerous action:
+        # nothing posts until the other approver taps Approve in DM.
+        payload = {"message": message, "channel_id": int(getattr(here, "id", 0) or 0)}
+        ap, status = await _request_approval(interaction.guild, state, "announce", interaction.user, payload)
+        if status == "sent":
+            await interaction.followup.send(embed=rnk_info(
+                "Waiting for approval",
+                "That announcement mentions @everyone/@here, so nothing posted yet — "
+                f"I DM'd <@{ap['approver_id']}> to approve it. They have "
+                f"{APPROVAL_TIMEOUT_MINUTES} minutes; if they deny it or don't answer, nothing posts.",
+                user=interaction.user), ephemeral=True)
+            await _log_dm(interaction.guild, state, "Approval requested",
+                          f"<@{interaction.user.id}> wants to announce (mentions @everyone/@here) — waiting on <@{ap['approver_id']}>.")
+        else:
+            reason = "their DMs are closed" if status == "closed" else "I couldn't reach them"
+            await interaction.followup.send(embed=rnk_error(
+                "Approval failed",
+                f"I couldn't DM <@{ap['approver_id']}> for approval ({reason}) — the announcement was cancelled. Nothing was posted.",
+                user=interaction.user), ephemeral=True)
+            await _log_dm(interaction.guild, state, "Approval failed",
+                          f"Announcement by <@{interaction.user.id}> cancelled — couldn't DM <@{ap['approver_id']}> for approval ({reason}).")
+        return
+    where, error = await _post_announce(interaction.guild, state, message, here)
+    if error == "couldn't post here":
         await interaction.followup.send(embed=rnk_error(
             "Couldn't post here",
             f"I couldn't post in {here.mention} — check I can send messages there.",
             user=interaction.user), ephemeral=True)
         return
-    partner_state = load_state(partner_guild.id)
-    target = _network_target_channel(partner_guild, partner_state)
-    if target is None:
+    if error:
         await interaction.followup.send(embed=rnk_warning(
             "Posted here only",
-            f"Posted {where[0]}, but I couldn't find any channel I can send in over in "
-            f"**{partner_guild.name}**.", user=interaction.user), ephemeral=True)
-        return
-    try:
-        await target.send(embed=announce_embed)
-        where.append(f"in **{partner_guild.name}** ({target.mention})")
-    except discord.DiscordException:
-        await interaction.followup.send(embed=rnk_warning(
-            "Posted here only",
-            f"Posted {where[0]}, but I couldn't post in **{partner_guild.name}** — "
-            "check my permissions there.", user=interaction.user), ephemeral=True)
+            f"Posted {where[0]}, but {error}.", user=interaction.user), ephemeral=True)
         return
     await interaction.followup.send(embed=rnk_success(
         "Announcement posted", "Posted " + " and ".join(where) + ".",
@@ -2285,6 +2321,26 @@ def set_required_roles(dm: dict, chosen) -> list:
     return dm["required_roles"]
 
 
+def remove_eligible_roles(dm: dict, role_ids) -> list:
+    """Remove roles from the DM-eligible list, leaving no stale
+    references behind: the roles are dropped from eligible_roles,
+    from required_roles (the AND gate), and any per-role template
+    for them is deleted. Removing a role that isn't eligible is a
+    no-op. If the eligible list ends up empty, the required-roles
+    gate is cleared too — required roles alone can trigger a DM, so
+    leaving them set would mean DMs still go out with 'no roles
+    set'. Returns the remaining eligible roles."""
+    remove = {int(r) for r in role_ids}
+    dm["eligible_roles"] = [r for r in dm.get("eligible_roles") or [] if int(r) not in remove]
+    dm["required_roles"] = [r for r in dm.get("required_roles") or [] if int(r) not in remove]
+    templates = dm.get("templates") or {}
+    for rid in remove:
+        templates.pop(str(rid), None)
+    if not dm["eligible_roles"]:
+        dm["required_roles"] = []
+    return dm["eligible_roles"]
+
+
 def _dm_summary_lines(guild, state) -> list:
     """Short /dmsetup status: a few lines, not the full config dump.
     The full line-by-line config still lives in _dm_config_lines
@@ -2359,10 +2415,40 @@ class DmRolesStepView(_AuthorizedView):
     """Step 1: eligible roles + required roles on one screen.
     Required roles are picked here too (second dropdown); a member
     needs ALL of them before the DM sends. Empty = any eligible
-    role triggers, as before."""
+    role triggers, as before. Roles are removed with the 'Remove
+    roles' dropdown (it lists only the currently eligible roles)
+    or the 'Clear all eligible' button."""
     def __init__(self, guild):
         super().__init__(timeout=300)
         self.guild = guild
+        # Removal dropdown: only the currently eligible roles, so the
+        # user ticks exactly the ones to drop. No eligible roles =
+        # nothing to remove, so the dropdown is left out entirely
+        # (a Select with no options can't render).
+        names = {int(r.id): r.name for r in getattr(guild, "roles", []) or []}
+        state = load_state(guild.id)
+        eligible = dm_state(state).get("eligible_roles") or []
+        if eligible:
+            sel = discord.ui.Select(
+                placeholder="Remove roles — tick roles to stop DMing",
+                min_values=1, max_values=min(25, len(eligible)),
+                options=[discord.SelectOption(
+                    label=names.get(int(r), f"Role {r}")[:100],
+                    value=str(int(r)),
+                    description="Stop DMing members with this role")
+                    for r in eligible])
+            sel.callback = self._on_remove_roles
+            self.add_item(sel)
+
+    async def _on_remove_roles(self, interaction: discord.Interaction):
+        values = (interaction.data or {}).get("values") or []
+        state = load_state(interaction.guild_id)
+        remove_eligible_roles(dm_state(state), [int(v) for v in values])
+        save_state(interaction.guild_id, state)
+        # Rebuild the view so the removal dropdown lists only the
+        # roles that are still eligible.
+        view = DmRolesStepView(interaction.guild or self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     def _step_embed(self, user):
         state = load_state(self.guild.id)
@@ -2370,11 +2456,14 @@ class DmRolesStepView(_AuthorizedView):
         names = _role_names_map(self.guild)
         roles = [f"<@&{r}>" for r in dm.get("eligible_roles") or []]
         required = [f"<@&{r}>" for r in dm.get("required_roles") or []]
-        return rnk_status("DM setup — 1) Roles", "\n".join([
+        lines = [
             "Eligible: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
             "Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
             "Priority: first listed = highest (use Priority order to reorder).",
-        ]), user=user)
+        ]
+        if roles:
+            lines.append("Remove: tick roles in the 'Remove roles' dropdown, or tap 'Clear all eligible'.")
+        return rnk_status("DM setup — 1) Roles", "\n".join(lines), user=user)
 
     async def _back(self, interaction: discord.Interaction):
         view = DmSetupView(self.guild)
@@ -2425,6 +2514,17 @@ class DmRolesStepView(_AuthorizedView):
         dm_state(state)["required_roles"] = []
         save_state(interaction.guild_id, state)
         await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
+
+    @discord.ui.button(label="Clear all eligible", style=discord.ButtonStyle.danger)
+    async def clear_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(interaction.guild_id)
+        dm = dm_state(state)
+        remove_eligible_roles(dm, list(dm.get("eligible_roles") or []))
+        save_state(interaction.guild_id, state)
+        # Rebuild the view: with no eligible roles left there is no
+        # removal dropdown to show.
+        view = DmRolesStepView(interaction.guild or self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2649,8 +2749,7 @@ async def dmroles_remove_slash(interaction: discord.Interaction, role: discord.R
     if int(role.id) not in [int(r) for r in dm.get("eligible_roles") or []]:
         await interaction.response.send_message(embed=rnk_error("Not eligible", f"{role.mention} isn't DM-eligible.", user=interaction.user), ephemeral=True)
         return
-    dm["eligible_roles"] = [r for r in dm["eligible_roles"] if int(r) != int(role.id)]
-    (dm.get("templates") or {}).pop(str(role.id), None)
+    remove_eligible_roles(dm, [int(role.id)])
     save_state(interaction.guild_id, state)
     await interaction.response.send_message(embed=rnk_success("Role removed", f"{role.mention} no longer triggers welcome DMs.", user=interaction.user), ephemeral=True)
 
@@ -2695,8 +2794,7 @@ async def dmroles_add_prefix(ctx: commands.Context, role: discord.Role):
 async def dmroles_remove_prefix(ctx: commands.Context, role: discord.Role):
     state = load_state(ctx.guild.id)
     dm = dm_state(state)
-    dm["eligible_roles"] = [r for r in dm.get("eligible_roles") or [] if int(r) != int(role.id)]
-    (dm.get("templates") or {}).pop(str(role.id), None)
+    remove_eligible_roles(dm, [int(role.id)])
     save_state(ctx.guild.id, state)
     await ctx.send(embed=rnk_success("Role removed", f"{role.mention} no longer triggers welcome DMs.", user=ctx.author))
 
@@ -3823,6 +3921,13 @@ async def on_ready():
                 bc["status"] = "cancelled"
                 save_state(guild.id, state)
                 log.info("Guild %s: broadcast %s was running at restart, marked cancelled (resume with /dmallresume)", guild.id, bc["id"])
+            # A restart never silently runs a pending approval: anything
+            # still waiting is expired, so it can only be started again.
+            expired_approvals = expire_pending_approvals(state)
+            if expired_approvals:
+                save_state(guild.id, state)
+                log.info("Guild %s: %d pending approval(s) expired at restart: %s",
+                         guild.id, len(expired_approvals), expired_approvals)
             await _resume_pending_for_guild(guild)
         except Exception as e:
             log.warning("Guild %s: startup DM resume failed (%s)", guild.id, e)

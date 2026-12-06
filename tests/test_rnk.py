@@ -1129,6 +1129,78 @@ def test_set_required_roles_caps_and_clears():
     assert bot.set_required_roles(dm, []) == []  # empty pick clears the gate
 
 
+# ============================================ removing eligible roles =======
+
+def test_remove_eligible_roles_drops_one_keeps_order_and_templates():
+    dm = _dm(eligible_roles=[10, 20, 30], required_roles=[10, 20],
+             templates={"10": "tpl A", "20": "tpl B", "default": "tpl default"})
+    assert bot.remove_eligible_roles(dm, [20]) == [10, 30]  # priority order kept
+    assert dm["required_roles"] == [10]  # dropped from the AND gate too
+    assert dm["templates"] == {"10": "tpl A", "default": "tpl default"}  # its template is gone
+
+
+def test_remove_eligible_roles_non_eligible_is_noop():
+    dm = _dm(eligible_roles=[10, 20], required_roles=[10],
+             templates={"10": "tpl A", "default": "tpl default"})
+    assert bot.remove_eligible_roles(dm, [99]) == [10, 20]
+    assert dm["required_roles"] == [10]
+    assert dm["templates"] == {"10": "tpl A", "default": "tpl default"}
+
+
+def test_remove_eligible_roles_last_one_leaves_clean_empty_state():
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    state = _state_with_dm(eligible_roles=[10], required_roles=[10],
+                           templates={"10": "tpl A", "default": "tpl default"})
+    dm = bot.dm_state(state)
+    assert bot.remove_eligible_roles(dm, [10]) == []
+    assert dm["required_roles"] == []  # gate cleared — no phantom sends
+    assert dm["templates"] == {"default": "tpl default"}
+    # A member with the removed role now triggers nothing.
+    member = _FakeMember([_FakeRole(10, "Verified")])
+    assert bot._choose_dm_for_member(guild, state, member) == (None, None, "")
+
+
+def test_remove_eligible_roles_empties_gate_even_if_required_role_wasnt_eligible():
+    # Required roles alone can trigger a DM, so emptying the eligible
+    # list must clear the gate or DMs would still go out.
+    dm = _dm(eligible_roles=[10], required_roles=[10, 20])
+    assert bot.remove_eligible_roles(dm, [10]) == []
+    assert dm["required_roles"] == []
+
+
+def test_dm_roles_step_view_remove_select_lists_only_eligible(tmp_path, monkeypatch):
+    import types
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10,
+                                  roles=[_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones"),
+                                         _FakeRole(30, "VIP")])
+    state = _state_with_dm(eligible_roles=[10, 20], required_roles=[10])
+    bot.save_state(999, state)
+    view = bot.DmRolesStepView(guild)
+    selects = [c for c in view.children
+               if isinstance(c, discord.ui.Select) and "Remove roles" in (c.placeholder or "")]
+    assert len(selects) == 1
+    assert [(o.label, o.value) for o in selects[0].options] == [
+        ("Verified", "10"), ("Day Ones", "20")]  # VIP is not eligible, so not listed
+    buttons = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
+    assert "Clear all eligible" in buttons
+
+
+def test_dm_roles_step_view_no_remove_select_when_no_eligible(tmp_path, monkeypatch):
+    import types
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10,
+                                  roles=[_FakeRole(10, "Verified")])
+    bot.save_state(999, _state_with_dm())
+    view = bot.DmRolesStepView(guild)
+    assert not [c for c in view.children
+                if isinstance(c, discord.ui.Select) and "Remove roles" in (c.placeholder or "")]
+    buttons = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
+    assert "Clear all eligible" in buttons  # clearing an empty list is harmless
+
+
 def test_dm_summary_lines_is_short():
     guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
     state = _state_with_dm(eligible_roles=[10, 20], required_roles=[10, 20],
@@ -1179,7 +1251,7 @@ def test_dm_roles_step_view_has_both_role_selects():
     assert any("Eligible roles" in p for p in placeholders)
     assert any("Required roles" in p for p in placeholders)
     buttons = [p for t, p in labels if t == "Button"]
-    assert buttons == ["Priority order", "Clear required roles", "← Back"], buttons
+    assert buttons == ["Priority order", "Clear required roles", "Clear all eligible", "← Back"], buttons
 
 
 def test_dm_message_step_view_buttons():
@@ -1212,3 +1284,211 @@ def test_dmsetup_step_views_block_unauthorized_users():
         it_no = _fake_interaction(555, 111)
         it_no.guild = guild
         assert asyncio.run(view.interaction_check(it_no)) is False
+
+
+# -------------------------------------------------- two-person approval
+
+from datetime import datetime, timedelta, timezone as _tz  # noqa: E402
+
+
+def _approval_dm():
+    state = bot.default_state()
+    return bot.dm_state(state)
+
+
+def _approval_now():
+    return datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc)
+
+
+def _approval_payload():
+    return {"message": "hello", "role_id": None, "batch_size": 10,
+            "delay_seconds": 60, "targets": [1, 2, 3]}
+
+
+def test_other_approver_elijah_gets_guild_owner():
+    assert bot.other_approver_id(_fake_guild(111), OWNER) == 111
+
+
+def test_other_approver_guild_owner_gets_elijah():
+    assert bot.other_approver_id(_fake_guild(111), 111) == OWNER
+
+
+def test_other_approver_none_when_elijah_owns_server():
+    # Same person holds both roles: no second person to ask.
+    assert bot.other_approver_id(_fake_guild(OWNER), OWNER) is None
+
+
+def test_other_approver_none_for_random_user_or_no_guild():
+    assert bot.other_approver_id(_fake_guild(111), 555) is None
+    assert bot.other_approver_id(None, OWNER) is None
+
+
+def test_needs_second_approval():
+    assert bot.needs_second_approval(_fake_guild(111), OWNER) is True
+    assert bot.needs_second_approval(_fake_guild(111), 111) is True
+    assert bot.needs_second_approval(_fake_guild(OWNER), OWNER) is False
+    assert bot.needs_second_approval(_fake_guild(111), 555) is False
+
+
+def test_contains_ping():
+    assert bot.contains_ping("@everyone hello") is True
+    assert bot.contains_ping("hey @HERE") is True
+    assert bot.contains_ping("@Everyone") is True
+    assert bot.contains_ping("hello everyone") is False
+    assert bot.contains_ping("no pings here") is False
+    assert bot.contains_ping("") is False
+    assert bot.contains_ping(None) is False
+
+
+def test_create_approval_pending_with_10_minute_expiry():
+    dm = _approval_dm()
+    ap = bot.create_approval(dm, "dmall", OWNER, 111, _approval_payload(), now=_approval_now())
+    assert ap["id"] == "ap1"
+    assert ap["status"] == "pending"
+    assert ap["initiator_id"] == OWNER and ap["approver_id"] == 111
+    assert ap["payload"]["targets"] == [1, 2, 3]
+    assert ap["expires_at"] == (_approval_now() + timedelta(minutes=10)).isoformat()
+    assert bot.approval_expired(ap, now=_approval_now() + timedelta(minutes=5)) is False
+    assert bot.approval_expired(ap, now=_approval_now() + timedelta(minutes=10)) is True
+    assert bot.approval_expired(ap, now=_approval_now() + timedelta(minutes=11)) is True
+
+
+def test_approval_ids_increment():
+    dm = _approval_dm()
+    a1 = bot.create_approval(dm, "dmall", OWNER, 111, {}, now=_approval_now())
+    a2 = bot.create_approval(dm, "announce", 111, OWNER, {}, now=_approval_now())
+    assert (a1["id"], a2["id"]) == ("ap1", "ap2")
+
+
+def test_pending_approval_payload_never_runs():
+    dm = _approval_dm()
+    ap = bot.create_approval(dm, "dmall", OWNER, 111, _approval_payload(), now=_approval_now())
+    assert bot.approved_action_payload(ap) is None  # pending: nothing may run
+
+
+def test_approve_then_payload_runs():
+    dm = _approval_dm()
+    ap = bot.create_approval(dm, "dmall", OWNER, 111, _approval_payload(), now=_approval_now())
+    assert bot.decide_approval(ap, "approved", now=_approval_now() + timedelta(minutes=2)) == "approved"
+    assert bot.approved_action_payload(ap) == _approval_payload()
+
+
+def test_deny_cancels_and_payload_never_runs():
+    dm = _approval_dm()
+    ap = bot.create_approval(dm, "dmall", OWNER, 111, _approval_payload(), now=_approval_now())
+    assert bot.decide_approval(ap, "denied", now=_approval_now() + timedelta(minutes=2)) == "denied"
+    assert bot.approved_action_payload(ap) is None
+    # A second decision can't revive it.
+    assert bot.decide_approval(ap, "approved", now=_approval_now() + timedelta(minutes=3)) == "denied"
+    assert bot.approved_action_payload(ap) is None
+
+
+def test_expiry_cancels_and_late_approve_is_expired():
+    dm = _approval_dm()
+    ap = bot.create_approval(dm, "dmall", OWNER, 111, _approval_payload(), now=_approval_now())
+    assert bot.decide_approval(ap, "approved", now=_approval_now() + timedelta(minutes=11)) == "expired"
+    assert ap["status"] == "expired"
+    assert bot.approved_action_payload(ap) is None
+
+
+def test_decide_approval_rejects_bad_decision():
+    dm = _approval_dm()
+    ap = bot.create_approval(dm, "dmall", OWNER, 111, {}, now=_approval_now())
+    with pytest.raises(ValueError):
+        bot.decide_approval(ap, "maybe", now=_approval_now())
+    assert ap["status"] == "pending"
+
+
+def test_expire_pending_approvals_sweeps_only_stale():
+    state = bot.default_state()
+    dm = bot.dm_state(state)
+    old = bot.create_approval(dm, "dmall", OWNER, 111, {}, now=_approval_now() - timedelta(minutes=11))
+    fresh = bot.create_approval(dm, "announce", 111, OWNER, {}, now=_approval_now())
+    done = bot.create_approval(dm, "dmall", OWNER, 111, {}, now=_approval_now())
+    bot.decide_approval(done, "approved", now=_approval_now())
+    expired = bot.expire_pending_approvals(state, now=_approval_now())
+    assert expired == [old["id"]]
+    assert old["status"] == "expired"
+    assert fresh["status"] == "pending"
+    assert done["status"] == "approved"
+
+
+def test_approval_timeout_is_10_minutes():
+    assert bot.APPROVAL_TIMEOUT_MINUTES == 10
+    assert bot.APPROVAL_TIMEOUT_SECONDS == 600
+
+
+def test_approval_view_only_intended_approver_can_tap():
+    import asyncio
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111)
+    view = bot.ApprovalView(999, "ap1", 111)
+    # The approver (guild owner) can tap.
+    it_ok = _fake_interaction(111, 111)
+    it_ok.guild = guild
+    assert asyncio.run(view.interaction_check(it_ok)) is True
+    # The initiator (Elijah) cannot approve their own request.
+    it_init = _fake_interaction(OWNER, 111)
+    it_init.guild = guild
+    assert asyncio.run(view.interaction_check(it_init)) is False
+    assert len(it_init.response.sent) == 1
+    _, kwargs = it_init.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "Only the person this approval was sent to" in kwargs["embed"].description
+    # A random member can't either.
+    it_no = _fake_interaction(555, 111)
+    it_no.guild = guild
+    assert asyncio.run(view.interaction_check(it_no)) is False
+
+
+def test_approval_embed_shows_full_details():
+    embed = bot.build_approval_embed("dmall", "Fugazi", OWNER, _approval_payload())
+    assert "mass DM" in embed.title
+    assert "3" in embed.description and "hello" in embed.description
+    assert str(OWNER) in embed.description
+    embed2 = bot.build_approval_embed("announce", "Fugazi", 111, {"message": "@everyone hi"})
+    assert "announcement" in embed2.title
+    assert "@everyone hi" in embed2.description
+
+
+class _FakeApprover:
+    def __init__(self, fail=None):
+        self.fail = fail
+        self.sent = []
+
+    async def send(self, embed=None, view=None):
+        if self.fail is not None:
+            raise self.fail
+        msg = object()
+        self.sent.append((embed, view))
+        return msg
+
+
+def _forbidden_error():
+    import discord
+    import types
+    err = discord.Forbidden.__new__(discord.Forbidden)
+    err.response = types.SimpleNamespace(status=403, reason="Forbidden")
+    err.status = 403
+    err.text = "DMs closed"
+    return err
+
+
+def test_send_approval_dm_sent_sets_view_message():
+    import asyncio
+    approver = _FakeApprover()
+    view = bot.ApprovalView(999, "ap1", 111)
+    status = asyncio.run(bot._send_approval_dm(
+        approver, bot.build_approval_embed("dmall", "Fugazi", OWNER, _approval_payload()), view))
+    assert status == "sent"
+    assert len(approver.sent) == 1
+    assert view.message is not None
+
+
+def test_send_approval_dm_closed_when_dms_closed():
+    import asyncio
+    approver = _FakeApprover(fail=_forbidden_error())
+    view = bot.ApprovalView(999, "ap1", 111)
+    status = asyncio.run(bot._send_approval_dm(
+        approver, bot.build_approval_embed("dmall", "Fugazi", OWNER, _approval_payload()), view))
+    assert status == "closed"
