@@ -1934,3 +1934,139 @@ def test_dm_sent_is_logged_through_webhook(tmp_path, monkeypatch):
     titles = [e.title for e in channel.created[0].sent]
     assert "Welcome DM sent" in titles
     assert "tok_secret_abc" not in "\n".join(_embed_text(e) for e in channel.created[0].sent)
+
+
+# ============================================================ /dmrole =======
+# Dedicated command for DMing one role a custom message. It is a thin
+# wrapper around the /dmall broadcast flow — same confirm step, same
+# two-person approval, same cap/batches/dedup/controls.
+
+def _dmrole_guild(owner_id, members):
+    import types
+    return types.SimpleNamespace(id=999, owner_id=owner_id, name="Fugazi",
+                                 members=members)
+
+
+def _dmrole_member(uid, role_ids, is_bot=False):
+    import types
+    return types.SimpleNamespace(id=uid, bot=is_bot,
+                                 roles=[types.SimpleNamespace(id=r) for r in role_ids])
+
+
+def _dmrole_role(rid=10, name="female"):
+    import types
+    return types.SimpleNamespace(id=rid, mention=f"<@&{rid}>", name=name)
+
+
+def test_dmrole_slash_registered_with_required_role_and_message():
+    from discord import app_commands
+    leaves = {c.qualified_name: c for c in bot.tree.walk_commands()
+              if isinstance(c, app_commands.Command)}
+    assert "dmrole" in leaves
+    cmd = leaves["dmrole"]
+    assert cmd.checks, "dmrole has no authorization check"
+    params = {p.name: p for p in cmd.parameters}
+    assert params["role"].required is True
+    assert params["message"].required is True
+    assert params["batch_size"].required is False
+    assert params["delay_seconds"].required is False
+
+
+def test_dmrole_prefix_registered_with_role_converter():
+    import discord
+    import inspect
+    cmd = bot.client.get_command("dmrole")
+    assert cmd is not None
+    sig = inspect.signature(cmd.callback)
+    assert sig.parameters["role"].annotation is discord.Role
+    assert "message" in sig.parameters
+
+
+def test_dmrole_targets_only_role_members_and_skips_bots():
+    guild = _dmrole_guild(111, [
+        _dmrole_member(1, [10]),
+        _dmrole_member(2, [10], is_bot=True),
+        _dmrole_member(3, [20]),
+        _dmrole_member(4, [10, 20]),
+    ])
+    targets, skipped = bot.filter_broadcast_targets(
+        bot._member_dicts(guild), [], role_id=10)
+    assert targets == [1, 4]
+    assert skipped == {"bots": 1, "already_sent": 0, "wrong_role": 1}
+
+
+def test_dmrole_flow_confirm_shows_role_count_and_approval_note(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _dmrole_guild(111, [
+        _dmrole_member(1, [10]),
+        _dmrole_member(2, [10], is_bot=True),
+        _dmrole_member(3, [20]),
+        _dmrole_member(4, [10, 20]),
+    ])
+    captured = []
+
+    async def respond(embed, view):
+        captured.append((embed, view))
+
+    asyncio.run(bot._start_dmall_flow(
+        None, guild, _fake_user(OWNER), "hi all", _dmrole_role(), None, None, respond))
+    assert len(captured) == 1
+    embed, view = captured[0]
+    assert "Confirm broadcast" in embed.title
+    assert "<@&10>" in embed.description
+    assert "**2** members" in embed.description
+    assert "Batches: **1** × 10" in embed.description
+    assert "Two-person approval" in embed.description
+    assert isinstance(view, bot.BroadcastConfirmView)
+    assert view.role.id == 10
+    assert view.targets == [1, 4]
+    # Confirm step only — nothing created/sent yet.
+    assert bot.dm_state(bot.load_state(999)).get("broadcasts") == {}
+
+
+def test_dmrole_flow_same_person_needs_no_second_approval(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _dmrole_guild(OWNER, [_dmrole_member(1, [10])])
+    captured = []
+
+    async def respond(embed, view):
+        captured.append((embed, view))
+
+    asyncio.run(bot._start_dmall_flow(
+        None, guild, _fake_user(OWNER), "hi all", _dmrole_role(), None, None, respond))
+    assert len(captured) == 1
+    embed, _view = captured[0]
+    assert "Two-person approval" not in embed.description
+
+
+def test_dmrole_flow_over_cap_rejected(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _dmrole_guild(111, [_dmrole_member(i, [10]) for i in range(1, 502)])
+    captured = []
+
+    async def respond(embed, view):
+        captured.append((embed, view))
+
+    asyncio.run(bot._start_dmall_flow(
+        None, guild, _fake_user(OWNER), "hi all", _dmrole_role(), None, None, respond))
+    assert len(captured) == 1
+    embed, view = captured[0]
+    assert "Too many members" in embed.title
+    assert view is None
+
+
+def test_dmrole_approval_deny_cancels_and_approve_keeps_role():
+    dm = _approval_dm()
+    payload = {"message": "hi all", "role_id": 10, "batch_size": 10,
+               "delay_seconds": 60, "targets": [1, 4]}
+    denied = bot.create_approval(dm, "dmall", OWNER, 111, payload, now=_approval_now())
+    assert bot.decide_approval(denied, "denied", now=_approval_now()) == "denied"
+    assert bot.approved_action_payload(denied) is None  # nothing may run
+    approved = bot.create_approval(dm, "dmall", OWNER, 111, payload, now=_approval_now())
+    assert bot.decide_approval(approved, "approved", now=_approval_now()) == "approved"
+    out = bot.approved_action_payload(approved)
+    assert out["role_id"] == 10
+    assert out["targets"] == [1, 4]

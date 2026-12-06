@@ -1731,7 +1731,8 @@ async def icon_help(interaction: discord.Interaction):
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
                  "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart\n"
+                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval", False),
                 ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
                  "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
@@ -4979,6 +4980,42 @@ async def dmall_prefix(ctx: commands.Context, *, args: str = ""):
     await _start_dmall_flow(ctx, ctx.guild, ctx.author, text, None, BROADCAST_DEFAULT_BATCH, BROADCAST_DEFAULT_DELAY, respond)
 
 
+# ------------------------------------------------------------ /dmrole -------
+# Dedicated command for DMing one role a custom message. It is a thin
+# wrapper around the /dmall broadcast flow — same confirm step, same
+# two-person approval, same 500 cap, batches, 429 back-off, dedup and
+# /dmallstatus / /dmallcancel / /dmallresume controls. No second
+# mass-DM system: _start_dmall_flow does all the work with role set.
+
+@tree.command(name="dmrole", description="DM everyone with one role a custom message — confirm first, then the other owner approves")
+@app_commands.describe(role="The role — only members with this role get the DM",
+                        message="The DM text (max 1500 chars)",
+                        batch_size="Members per batch, 1-25 (default 10)",
+                        delay_seconds="Seconds between batches, 30-300 (default 60)")
+@_slash_broadcast_admin()
+async def dmrole_slash(interaction: discord.Interaction, role: discord.Role, message: str,
+                       batch_size: int = BROADCAST_DEFAULT_BATCH, delay_seconds: int = BROADCAST_DEFAULT_DELAY):
+    await interaction.response.defer(ephemeral=True)
+
+    async def respond(embed, view):
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+
+    await _start_dmall_flow(interaction, interaction.guild, interaction.user, message, role, batch_size, delay_seconds, respond)
+
+
+@client.command(name="dmrole")
+@_prefix_broadcast_admin()
+async def dmrole_prefix(ctx: commands.Context, role: discord.Role, *, message: str = ""):
+    if not (message or "").strip():
+        await ctx.send(embed=rnk_error("Empty message", "Usage: `,dmrole @role <message>`.", user=ctx.author))
+        return
+
+    async def respond(embed, view):
+        await ctx.send(embed=embed, view=view)
+
+    await _start_dmall_flow(ctx, ctx.guild, ctx.author, message, role, BROADCAST_DEFAULT_BATCH, BROADCAST_DEFAULT_DELAY, respond)
+
+
 @tree.command(name="dmallstatus", description="Show the running broadcast and its progress")
 @_slash_broadcast_admin()
 async def dmallstatus_slash(interaction: discord.Interaction):
@@ -5250,7 +5287,8 @@ async def help_prefix(ctx: commands.Context):
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
                  "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart\n"
+                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval", False),
                 ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
                  "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "

@@ -189,13 +189,21 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 | `/dmadminrole [@role]` | Set the DM admin role — note: it no longer grants command access on its own (empty = clear) |
 | `/dmfooter [text]` | Custom DM footer (empty = default) |
 
-## Mass DM / broadcast (`/dmall`)
+## Mass DM / broadcast (`/dmall`, `/dmrole`)
 
 > ⚠️ **Warning: mass DMs are the fastest way to get a bot flagged by Discord.** Use sparingly, only to members who expect it, and keep batches slow — that's why the defaults are slow.
 
 ```
 /dmall message:the $500 giveaway ends tonight! [role:@Day Ones] [batch_size:10] [delay_seconds:60]
 ```
+
+**DM one role directly — `/dmrole @role <message>`** (same engine as `/dmall`, no separate system):
+
+```
+/dmrole @female the $500 giveaway ends tonight — get your entries in!
+```
+
+It DMs every non-bot member with that role, and goes through the exact same steps as `/dmall`: confirm embed showing the role and exact member count, then two-person approval (the other owner approves it in DM), then batches of 10, 60s apart. The same `/dmallstatus` / `/dmallcancel` / `/dmallresume` controls work for it. Prefix: `,dmrole @female <message>`.
 
 - **Confirm first:** nothing sends until you tap **Confirm** on an ephemeral embed showing exactly how many members will be targeted (after filtering), how many batches, estimated time, and the flagging warning. **Cancel** discards it.
 - **Two-person approval:** after you confirm, the bot DMs the *other* owner (Elijah or the server owner — whichever one didn't start it) with the full details and **Approve** / **Deny** buttons. Nothing sends until they tap **Approve**. Deny, no answer in 10 minutes, or undeliverable DM = cancelled, nothing sent. If Elijah *is* the server owner, there's no second person, so the confirm step alone is enough. See "Two-person approval" below.
@@ -211,6 +219,7 @@ Dangerous actions need **both** authorized people to agree — Elijah (the bot o
 
 **What's gated:**
 - **`/dmall` (mass DM)** — every broadcast, after the normal confirm step. The approval DM shows who started it, which server, the exact message, how many members it reaches, batches and estimated time.
+- **`/dmrole` (DM one role)** — same as `/dmall`: every role DM, after the normal confirm step. The approval DM shows the role, the exact message, how many members it reaches, batches and estimated time.
 - **`/network announce` — only when the message mentions `@everyone` or `@here`.** A plain announcement posts as before, no approval needed. A pinging announcement waits for the other owner's approval first, then posts in both servers.
 
 **How it works:**
@@ -284,7 +293,8 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/dmadminrole [@role]` | DM admin role (no longer grants access on its own) | Bot owner + server owner |
 | `/dmfooter [text]` | Custom DM footer | Bot owner + server owner |
 | `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first, then the other owner approves it in DM) | Bot owner + server owner |
-| `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls | Bot owner + server owner |
+| `/dmrole @role <message> [batch_size] [delay_seconds]` | DM everyone with one role (same confirm + approval as `/dmall`) | Bot owner + server owner |
+| `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls (work for `/dmrole` too) | Bot owner + server owner |
 | `/logwebhook status` / `test` / `refresh` | Webhook logging — 🪄 makes its own webhook in the log channel, like Bleed (no URL to paste) | Bot owner + server owner |
 
 Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …).
