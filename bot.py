@@ -2885,8 +2885,42 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     except discord.DiscordException:
         pass
 
+@client.command(name="help", description="How to use rnk")
+async def help_prefix(ctx: commands.Context):
+    """`,help` — the prefix version of `/icon help`. There was no prefix
+    help command before, so `,help` fell through to the generic error
+    handler. This lists the same cheat-sheet as the slash version."""
+    await ctx.send(embed=rnk_info(
+        "rnk — how to use it",
+        "Rotates your server icon, links two servers, and DMs new members.",
+        user=ctx.author,
+        fields=[("Icons", "`/icon add` — upload an image (PNG/JPG/GIF, max 10 MB)\n"
+                 "Add at least 2, then `/icon start 30` — rotates every 30 minutes", False),
+                ("Change it live", "`/icon interval 15` or `/icon mode random`\n"
+                 "`/icon stop` to pause, `/icon status` to check", False),
+                ("Network", "`/network link <server_id>` links two servers\n"
+                 "`/network announce <message>` posts in both", False),
+                ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
+                ("Role-gated DMs", "`/dmsetup` — pick roles, templates, timeout, log channel, network name", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
+                ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
+                 "(min 5 — Discord rate-limits server edits).\n"
+                 "Manage Server is needed to change settings. "
+                 "Animated GIF icons need Boost Level 1.", False)]))
+
+
 @client.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    # Unknown command (e.g. a typo) is not a crash — say so once, plainly.
+    if isinstance(error, commands.CommandNotFound):
+        try:
+            await ctx.send(embed=rnk_info(
+                "Unknown command",
+                f"I don't know `,{ctx.invoked_with}` — try `,help` for the list.",
+                user=ctx.author))
+        except discord.DiscordException:
+            pass
+        return
     if isinstance(error, commands.CheckFailure):
         msg = "You need the **Manage Server** permission (or the configured DM admin role) to do that."
     elif isinstance(error, commands.BadArgument):
