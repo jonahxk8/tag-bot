@@ -79,6 +79,8 @@ rnk-discord-bot/
 
 That's it — the icon now changes every 30 minutes. Interval range **5–10,080 minutes** (5 min minimum — Discord rate-limits server edits, so 1 minute would get blocked).
 
+**Transparency is kept as-is:** a transparent PNG or GIF stays transparent — the bot never fills in a background. Non-square images are padded to square with transparent pixels (nothing is cropped off), images are never upscaled, and an image that is already square and 1024px or smaller is stored exactly as uploaded. Animated GIFs keep their frame count, frame timings and loop count.
+
 ## Network (Fugazi + /room)
 
 Link two servers so they act as one network: post an announcement in both at once, and new members get told about the partner server. Example setup is **Fugazi** (main community) + **/room** (giveaway hub) — no server IDs or invite links are hardcoded, you link whatever two servers you want.

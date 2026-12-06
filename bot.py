@@ -99,8 +99,58 @@ def next_index(current: int, count: int, mode: str, rng: random.Random = None) -
     return (current + 1) % count
 
 
+def _ext_for_format(fmt: str) -> str:
+    """File extension for a Pillow format name (JPEG -> jpg)."""
+    return "jpg" if fmt == "JPEG" else fmt.lower()
+
+
+def _pad_to_square(img: Image.Image) -> Image.Image:
+    """Pad an RGBA image to a square with transparent pixels, centred.
+
+    Nothing is cropped: the whole image is kept, and the empty space
+    stays transparent (alpha 0) instead of becoming a solid background.
+    """
+    w, h = img.size
+    side = max(w, h)
+    if w == h:
+        return img
+    canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+    canvas.paste(img, ((side - w) // 2, (side - h) // 2), img)
+    return canvas
+
+
+def _has_transparency(img: Image.Image) -> bool:
+    return img.getchannel("A").getextrema()[0] < 255
+
+
+def _rgba_to_gif_frame(frame: Image.Image, reserve_transparency: bool) -> Image.Image:
+    """Convert an RGBA frame to a palettised GIF frame, keeping transparency.
+
+    When reserve_transparency is True, the palette is limited to 255
+    colours and index 255 is reserved for transparent pixels, so no
+    real colour ever becomes transparent by accident. Without it the
+    frame is quantised to a full 256-colour palette.
+    """
+    if not reserve_transparency:
+        return frame.convert("RGB").quantize(
+            colors=256, method=Image.Quantize.MEDIANCUT)
+    rgb = frame.convert("RGB")
+    p = rgb.quantize(colors=255, method=Image.Quantize.MEDIANCUT)
+    # Pixels with alpha < 128 are transparent -> palette index 255.
+    mask = frame.getchannel("A").point(lambda a: 255 if a < 128 else 0)
+    p.paste(255, mask=mask)
+    p.info["transparency"] = 255
+    return p
+
+
 def process_image(data: bytes, filename: str) -> tuple[bytes, str]:
-    """Validate + square-crop + resize an uploaded image to 1024x1024.
+    """Validate + square-pad an uploaded image for use as a server icon.
+
+    Transparency is preserved end to end: non-square images are padded
+    to square with transparent pixels (never cropped), images are never
+    upscaled, and an image that is already square and <= 1024px is
+    stored exactly as uploaded — no re-encode at all. An image with
+    any transparency is never saved as JPEG.
     Returns (image_bytes, extension). Raises ValueError on bad input."""
     if len(data) > MAX_ICON_BYTES:
         raise ValueError("Image is too big — max 10 MB.")
@@ -113,46 +163,95 @@ def process_image(data: bytes, filename: str) -> tuple[bytes, str]:
         raise ValueError("Use a PNG, JPG, GIF or WEBP image.")
 
     if fmt == "GIF":
-        return _process_gif(img), "gif"
+        return _process_gif(img, data), "gif"
 
-    # Static image: centre-crop to a square, resize to 1024x1024.
-    img = img.convert("RGBA")
+    # Static image: pad to square with transparency, downscale only.
     w, h = img.size
-    side = min(w, h)
-    img = img.crop(((w - side) // 2, (h - side) // 2,
-                    (w - side) // 2 + side, (h - side) // 2 + side))
-    img = img.resize((ICON_SIZE, ICON_SIZE), Image.LANCZOS)
+    if w == h and max(w, h) <= ICON_SIZE:
+        return data, _ext_for_format(fmt)
+    img = _pad_to_square(img.convert("RGBA"))
+    if img.size[0] > ICON_SIZE:
+        img = img.resize((ICON_SIZE, ICON_SIZE), Image.LANCZOS)
     out = io.BytesIO()
     # Keep transparency if there is any, otherwise save as smaller JPEG.
-    if img.getchannel("A").getextrema()[0] < 255:
+    if _has_transparency(img):
         img.save(out, "PNG")
         return out.getvalue(), "png"
     img.convert("RGB").save(out, "JPEG", quality=92)
     return out.getvalue(), "jpg"
 
 
-def _process_gif(img: Image.Image) -> bytes:
-    """Resize every frame of an animated GIF to 1024x1024 (square crop)."""
-    frames = []
+def _process_gif(img: Image.Image, original_data: bytes) -> bytes:
+    """Re-encode a GIF that needs resizing/padding, preserving
+    transparency, frame count, frame durations and loop count.
+
+    A GIF that is already square and <= 1024px is returned untouched.
+    Otherwise every frame is composited onto the previous frame
+    (partial / delta frames and disposal methods are honoured), padded
+    to square with transparency, and downscaled only if larger than
+    1024px — never upscaled."""
+    w, h = img.size
+    if w == h and max(w, h) <= ICON_SIZE:
+        return original_data
+
+    side = max(w, h)
+    scale = ICON_SIZE / side if side > ICON_SIZE else 1.0
+    out_side = int(round(side * scale))
+    loop = img.info.get("loop", 0)
+    n_frames = getattr(img, "n_frames", 1)
+
+    # First pass: composite every frame onto a full-size RGBA canvas.
+    rgba_frames = []
     durations = []
-    try:
-        while True:
-            frame = img.convert("RGBA")
-            w, h = frame.size
-            side = min(w, h)
-            frame = frame.crop(((w - side) // 2, (h - side) // 2,
-                                (w - side) // 2 + side, (h - side) // 2 + side))
-            frame = frame.resize((ICON_SIZE, ICON_SIZE), Image.LANCZOS)
-            frames.append(frame.convert("P", palette=Image.ADAPTIVE))
-            durations.append(img.info.get("duration", 100))
-            img.seek(img.tell() + 1)
-    except EOFError:
-        pass
-    if not frames:
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    prev_disposal = 0
+    prev_bbox = None
+    before_prev = None
+    for i in range(n_frames):
+        img.seek(i)
+        durations.append(img.info.get("duration", 100))
+        try:
+            bbox = img.tile[0][1]  # (x0, y0, x1, y1) of this frame
+        except Exception:
+            bbox = (0, 0, w, h)
+        frame_rgba = img.convert("RGBA")
+        if i > 0:
+            if prev_disposal == 2 and prev_bbox:
+                # Previous frame said "restore to background": clear
+                # the area it covered back to transparent.
+                clear = Image.new(
+                    "RGBA",
+                    (prev_bbox[2] - prev_bbox[0], prev_bbox[3] - prev_bbox[1]),
+                    (0, 0, 0, 0))
+                canvas.paste(clear, (prev_bbox[0], prev_bbox[1]))
+            elif prev_disposal == 3 and before_prev is not None:
+                # Previous frame said "restore to previous": undo it.
+                canvas = before_prev.copy()
+        before_prev = canvas.copy()
+        region = frame_rgba.crop(bbox)
+        canvas.paste(region, (bbox[0], bbox[1]), region)
+        prev_disposal = getattr(img, "disposal_method", 0) or 0
+        prev_bbox = bbox
+        rgba_frames.append(canvas.copy())
+
+    if not rgba_frames:
         raise ValueError("Couldn't read that GIF.")
+
+    # Second pass: pad to square, downscale only, palettise.
+    any_transparent = any(_has_transparency(f) for f in rgba_frames)
+    frames = []
+    for frame in rgba_frames:
+        padded = _pad_to_square(frame)
+        if scale != 1.0:
+            padded = padded.resize((out_side, out_side), Image.LANCZOS)
+        frames.append(_rgba_to_gif_frame(padded, any_transparent))
+
     out = io.BytesIO()
-    frames[0].save(out, "GIF", save_all=True, append_images=frames[1:],
-                   duration=durations, loop=0)
+    save_kwargs = {"save_all": True, "append_images": frames[1:],
+                   "duration": durations, "loop": loop, "disposal": 2}
+    if any_transparent:
+        save_kwargs["transparency"] = 255
+    frames[0].save(out, "GIF", **save_kwargs)
     return out.getvalue()
 
 

@@ -107,8 +107,111 @@ def test_process_image_keeps_gif_animated():
     out, ext = bot.process_image(buf.getvalue(), "spin.gif")
     assert ext == "gif"
     img = Image.open(io.BytesIO(out))
-    assert img.size == (1024, 1024)
+    # Padded to square, not upscaled: 800x600 -> 800x800.
+    assert img.size == (800, 800)
     assert img.format == "GIF"
+    assert img.n_frames == 2
+
+
+def _wing_rgba(size, color=(255, 255, 255, 255)):
+    """A transparent image with opaque content touching every edge,
+    like a wing: cropping any side would cut content off."""
+    img = Image.new("RGBA", size, (0, 0, 0, 0))
+    w, h = size
+    for x in range(w):
+        img.putpixel((x, h // 2), color)
+    for y in range(h):
+        img.putpixel((w // 2, y), color)
+    img.putpixel((0, 0), color)
+    img.putpixel((w - 1, h - 1), color)
+    return img
+
+
+def _gif_bytes(frames, durations, loop=0):
+    buf = io.BytesIO()
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:],
+                   duration=durations, loop=loop)
+    return buf.getvalue()
+
+
+def test_transparent_gif_keeps_transparency():
+    # Square + small: stored untouched, byte for byte.
+    wing = _wing_rgba((400, 400))
+    raw = _gif_bytes([wing], [100])
+    out, ext = bot.process_image(raw, "wing.gif")
+    assert ext == "gif"
+    assert out == raw
+    # Non-square: must be re-encoded, but transparency must survive.
+    wide = _wing_rgba((600, 400))
+    out, ext = bot.process_image(_gif_bytes([wide], [100]), "wing.gif")
+    assert ext == "gif"
+    img = Image.open(io.BytesIO(out))
+    assert img.size == (600, 600)
+    rgba = img.convert("RGBA")
+    assert rgba.getpixel((0, 0))[3] == 0  # corner stays transparent
+    assert rgba.getpixel((300, 300))[3] == 255  # wing content kept
+    # The output GIF itself carries a transparency index.
+    assert img.info.get("transparency") is not None
+
+
+def test_animated_gif_keeps_frame_count_and_durations():
+    frames = [_wing_rgba((600, 400), c) for c in
+              ((255, 255, 255, 255), (0, 0, 0, 255), (255, 0, 0, 255))]
+    durations = [100, 250, 400]
+    out, ext = bot.process_image(_gif_bytes(frames, durations, loop=3), "wings.gif")
+    assert ext == "gif"
+    img = Image.open(io.BytesIO(out))
+    assert img.n_frames == 3
+    assert img.info.get("loop") == 3
+    seen = []
+    for i in range(img.n_frames):
+        img.seek(i)
+        seen.append(img.info.get("duration"))
+    assert seen == durations
+
+
+def test_non_square_transparent_png_padded_not_cropped():
+    wing = _wing_rgba((600, 400))
+    buf = io.BytesIO()
+    wing.save(buf, "PNG")
+    out, ext = bot.process_image(buf.getvalue(), "wing.png")
+    assert ext == "png"
+    img = Image.open(io.BytesIO(out))
+    assert img.size == (600, 600)  # square, padded — not cropped to 400x400
+    rgba = img.convert("RGBA")
+    # Corners of the padded canvas are transparent, not a solid background.
+    assert rgba.getpixel((0, 0))[3] == 0
+    assert rgba.getpixel((599, 599))[3] == 0
+    # The whole wing is still there: content that touched every edge
+    # of the original is present at its padded position (offset y +100).
+    assert rgba.getpixel((0, 100))[3] == 255
+    assert rgba.getpixel((599, 499))[3] == 255
+    assert rgba.getpixel((300, 300))[3] == 255
+
+
+def test_square_small_transparent_png_and_gif_pass_through_unchanged():
+    wing = _wing_rgba((400, 400))
+    buf = io.BytesIO()
+    wing.save(buf, "PNG")
+    raw_png = buf.getvalue()
+    out, ext = bot.process_image(raw_png, "wing.png")
+    assert ext == "png"
+    assert out == raw_png
+    raw_gif = _gif_bytes([wing], [100])
+    out, ext = bot.process_image(raw_gif, "wing.gif")
+    assert ext == "gif"
+    assert out == raw_gif
+
+
+def test_large_transparent_gif_downscaled_keeps_transparency():
+    wing = _wing_rgba((2000, 1200))
+    out, ext = bot.process_image(_gif_bytes([wing], [100]), "big.gif")
+    assert ext == "gif"
+    img = Image.open(io.BytesIO(out))
+    assert img.size == (1024, 1024)
+    rgba = img.convert("RGBA")
+    assert rgba.getpixel((0, 0))[3] == 0
+    assert rgba.getpixel((512, 512))[3] == 255
 
 
 def test_process_image_rejects_bad_file():
