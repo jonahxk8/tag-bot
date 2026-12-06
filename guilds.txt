@@ -1,6 +1,0 @@
-# One guild per line: <guild_id> <label>
-# Lines starting with # are ignored. Order = rotation order.
-
-1528406719477059775
-1570017524647727104
-1559675667467993110
