@@ -832,6 +832,53 @@ def default_welcome_message(partner_name) -> str:
     return base
 
 
+# ------------------------------------------------------------- autoping -----
+# Ping a new member in a channel when they join. Separate from
+# welcome DMs (those go to the member's DMs) — both can be on at
+# once. Off by default; per guild, migration-safe.
+
+AUTOPING_DEFAULT_MESSAGE = "{user} welcome to {server}!"
+
+
+def default_autoping_state() -> dict:
+    return {"enabled": False, "channel_id": None, "message": None}
+
+
+def autoping_state(state: dict) -> dict:
+    """Return state['autoping'], migrating/merging defaults in place."""
+    cfg = state.get("autoping")
+    if not isinstance(cfg, dict):
+        cfg = {}
+        state["autoping"] = cfg
+    for key, value in default_autoping_state().items():
+        if key not in cfg:
+            cfg[key] = value
+    return cfg
+
+
+def autoping_message(cfg: dict, user_mention, username, server_name,
+                     member_count) -> str:
+    """Render the autoping message. Placeholders: {user} (mention),
+    {name}, {server}, {members} / {memberCount}. None message = default."""
+    template = (cfg or {}).get("message") or AUTOPING_DEFAULT_MESSAGE
+    return render_dm_template(template, user_mention, username, server_name,
+                              member_count, "", "", None)
+
+
+def _autoping_status_lines(guild, state) -> list:
+    """Short status lines for /autoping status (slash + prefix)."""
+    cfg = autoping_state(state)
+    channel_id = cfg.get("channel_id")
+    get_channel = getattr(guild, "get_channel", None)
+    ch = get_channel(channel_id) if callable(get_channel) and channel_id else None
+    channel_text = ch.mention if ch else (f"<#{channel_id}>" if channel_id else "not set")
+    return [
+        f"Autoping: {'on' if cfg.get('enabled') else 'off'}",
+        f"Channel: {channel_text}",
+        f"Message: {(cfg.get('message') or AUTOPING_DEFAULT_MESSAGE)[:120]}",
+    ]
+
+
 def validate_partner_id(value, this_guild_id) -> int:
     """Turn user input into a partner guild ID, or raise ValueError.
     Rejects non-numeric input and linking a server to itself.
@@ -1030,6 +1077,9 @@ def default_state() -> dict:
         # Custom join DMs
         "welcome_dm_enabled": False,  # default OFF — opt in with /welcome dm enable
         "welcome_dm_message": None,   # custom template, or None = default
+        # Autoping: ping new members in a channel when they join
+        # (off by default — /autoping set #channel turns it on)
+        "autoping": default_autoping_state(),
         # Role-gated welcome DMs + mass-DM broadcasts (see default_dm_state)
         "dm": default_dm_state(),
     }
@@ -1782,7 +1832,8 @@ def build_help_embed(user):
                 ("Network", "`/network link <invite link>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/dmsetup` — pick roles, templates, timeout\n"
-                 "`/welcome dm set <message>` then `/welcome dm enable`", False),
+                 "`/welcome dm set <message>` then `/welcome dm enable`\n"
+                 "`/autoping set #channel` — ping new members in a channel", False),
                 ("Mass DMs", "`/dmall <message>` or `/dmrole @role <message>`\n"
                  "Confirm first — the other owner approves in DM (Elijah bypasses)", False),
                 ("Logs", "`/logwebhook status` — logs go through 🪄's own webhook\n"
@@ -2739,6 +2790,52 @@ async def _resume_pending_for_guild(guild):
     save_state(guild.id, state)
 
 
+async def _send_autoping(guild, state, member) -> str:
+    """Ping a new member in the autoping channel. Returns 'sent',
+    'disabled', 'no_channel', 'bot' or 'failed'. Bots are skipped.
+    The mention goes in the message content so it actually pings,
+    and the same text rides in an invisible embed with the member's
+    avatar as thumbnail. A deleted/unreachable channel is logged
+    via the log channel and never crashes."""
+    if getattr(member, "bot", False):
+        return "bot"
+    cfg = autoping_state(state)
+    if not cfg.get("enabled"):
+        return "disabled"
+    channel_id = cfg.get("channel_id")
+    if not channel_id:
+        return "no_channel"
+    log_channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
+    channel = guild.get_channel(channel_id) if guild is not None else None
+    if channel is None:
+        await send_log(guild, state, "Autoping failed",
+                       f"Autoping channel <#{channel_id}> is gone — pick a new one with `/autoping set`.",
+                       actor=member, channel_id=log_channel_id)
+        return "failed"
+    text = autoping_message(cfg, member.mention, member.name, guild.name,
+                            getattr(guild, "member_count", 0) or 0)
+    avatar_url = None
+    try:
+        avatar_url = member.display_avatar.url
+    except Exception:
+        avatar_url = None
+    embed = rnk_embed(f"Welcome to {guild.name}", text, INVISIBLE,
+                      thumbnail=avatar_url, footer=f"🪄 • {guild.name}")
+    try:
+        await channel.send(content=member.mention, embed=embed)
+    except discord.DiscordException:
+        await send_log(guild, state, "Autoping failed",
+                       f"Couldn't post in <#{channel_id}> — check I can send messages there.",
+                       actor=member, channel_id=log_channel_id)
+        return "failed"
+    except Exception:
+        await send_log(guild, state, "Autoping failed",
+                       f"Couldn't post in <#{channel_id}> — check I can send messages there.",
+                       actor=member, channel_id=log_channel_id)
+        return "failed"
+    return "sent"
+
+
 @client.event
 async def on_member_join(member: discord.Member):
     """Role-gated DMs (Option A pending queue) + legacy welcome DMs.
@@ -2753,6 +2850,13 @@ async def on_member_join(member: discord.Member):
     guild = member.guild
     state = load_state(guild.id)
     dm = dm_state(state)
+    # Autoping runs first, independent of the DM systems below — it
+    # posts in a channel, welcome DMs go to the member's DMs, and
+    # both can be on at once. Never raises.
+    try:
+        await _send_autoping(guild, state, member)
+    except Exception:
+        pass
     if dm.get("eligible_roles") or dm.get("required_roles"):
         if has_received_dm(dm.get("sent") or {}, member.id):
             return
@@ -2938,6 +3042,7 @@ def _dm_config_lines(guild, state) -> list:
         f"Log webhook: {describe_log_webhook(state, dm.get('log_channel_id') or state.get('log_channel_id'))}",
         f"Admin role: <@&{dm.get('admin_role_id')}> (set — no access on its own)" if dm.get("admin_role_id") else "Admin role: not set",
         f"Shared roles (network): {'on' if dm.get('shared_roles') else 'off'}",
+        f"Autoping: " + (f"on in <#{autoping_state(state).get('channel_id')}>" if autoping_state(state).get('enabled') and autoping_state(state).get('channel_id') else "off"),
         f"Footer: {dm.get('custom_footer') or 'default'}",
         f"Default template: {default_tpl[:200]}",
         f"Sent (all time): {len(dm.get('sent') or {})}  •  Pending: {len(dm.get('pending') or {})}",
@@ -3106,6 +3211,12 @@ def _dm_summary_lines(guild, state) -> list:
     templates = dm.get("templates") or {}
     default_tpl = template_text(templates.get("default")) or _default_dm_template(state, _partner_name(state))
     log = f"<#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "not set"
+    ap = autoping_state(state)
+    ap_line = "Autoping: off"
+    if ap.get("enabled") and ap.get("channel_id"):
+        ap_line = f"Autoping: on in <#{ap.get('channel_id')}>"
+    elif ap.get("channel_id"):
+        ap_line = f"Autoping: off (channel <#{ap.get('channel_id')}> set)"
     return [
         "Roles: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
         "Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
@@ -3113,6 +3224,7 @@ def _dm_summary_lines(guild, state) -> list:
         f"Timeout: {dm.get('pending_timeout_hours')}h  •  Log: {log}  •  Network: {_network_name(state, guild.name)}",
         f"Sent: {len(dm.get('sent') or {})}  •  Pending: {len(dm.get('pending') or {})}" +
         ("  •  Paused" if dm.get("paused") else ""),
+        ap_line,
     ]
 
 
@@ -3532,6 +3644,157 @@ async def dmsetup_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     embed = rnk_status("DM setup", "\n".join(_dm_summary_lines(ctx.guild, state)), user=ctx.author)
     await _prefix_reply(ctx, embed=embed, view=DmSetupView(ctx.guild))
+
+
+# ---------------------------------------------------------- /autoping ------
+# Ping new members in a channel when they join. Off by default.
+# Separate from welcome DMs (those go to the member's DMs) — both
+# can be on at once. Bot owner + server owner only, like everything.
+
+autoping_group = app_commands.Group(name="autoping", description="Ping new members in a channel when they join")
+
+
+@autoping_group.command(name="set", description="Set the autoping channel and message (turns autoping on)")
+@app_commands.describe(channel="Channel to ping new members in",
+                        message="Custom message — {user} {name} {server} {members}. Empty = default")
+@_slash_dm_admin()
+async def autoping_set_slash(interaction: discord.Interaction, channel: discord.TextChannel, message: str = None):
+    state = load_state(interaction.guild_id)
+    cfg = autoping_state(state)
+    warning = None
+    if message:
+        try:
+            warning = validate_welcome_message(message)
+        except ValueError as e:
+            await interaction.response.send_message(embed=rnk_error("Invalid message", str(e), user=interaction.user), ephemeral=True)
+            return
+        cfg["message"] = message
+    cfg["channel_id"] = channel.id
+    cfg["enabled"] = True
+    save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Autoping set",
+                   f"New members will be pinged in {channel.mention}.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    desc = f"New members get pinged in {channel.mention}."
+    if warning:
+        desc += f"\n{warning}"
+    await interaction.response.send_message(embed=rnk_success("Autoping on", desc, user=interaction.user), ephemeral=True)
+
+
+@autoping_group.command(name="enable", description="Turn autoping on (needs a channel set first)")
+@_slash_dm_admin()
+async def autoping_enable_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    cfg = autoping_state(state)
+    if not cfg.get("channel_id"):
+        await interaction.response.send_message(embed=rnk_error(
+            "No channel set", "Set a channel first — `/autoping set #channel`.",
+            user=interaction.user), ephemeral=True)
+        return
+    cfg["enabled"] = True
+    save_state(interaction.guild_id, state)
+    await interaction.response.send_message(embed=rnk_success(
+        "Autoping on", f"New members get pinged in <#{cfg['channel_id']}>.",
+        user=interaction.user), ephemeral=True)
+
+
+@autoping_group.command(name="disable", description="Turn autoping off (channel and message are kept)")
+@_slash_dm_admin()
+async def autoping_disable_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    cfg = autoping_state(state)
+    cfg["enabled"] = False
+    save_state(interaction.guild_id, state)
+    await interaction.response.send_message(embed=rnk_success(
+        "Autoping off", "New members won't be pinged. Your channel and message are kept.",
+        user=interaction.user), ephemeral=True)
+
+
+@autoping_group.command(name="status", description="Show the autoping channel, message and whether it's on")
+@_slash_dm_admin()
+async def autoping_status_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    await interaction.response.send_message(embed=rnk_status(
+        "Autoping", "\n".join(_autoping_status_lines(interaction.guild, state)),
+        user=interaction.user), ephemeral=True)
+
+
+tree.add_command(autoping_group)
+
+
+@client.group(name="autoping", invoke_without_command=True)
+@_prefix_dm_admin()
+async def autoping_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "autoping",
+        "Usage: `,autoping set #channel [message]` / `,autoping enable` / "
+        "`,autoping disable` / `,autoping status`",
+        user=ctx.author))
+
+
+@autoping_prefix.command(name="set")
+@_prefix_dm_admin()
+async def autoping_set_prefix(ctx: commands.Context, channel: discord.TextChannel, *, message: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = autoping_state(state)
+    warning = None
+    if message.strip():
+        try:
+            warning = validate_welcome_message(message)
+        except ValueError as e:
+            await _prefix_reply(ctx, embed=rnk_error("Invalid message", str(e), user=ctx.author))
+            return
+        cfg["message"] = message
+    cfg["channel_id"] = channel.id
+    cfg["enabled"] = True
+    save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Autoping set",
+                   f"New members will be pinged in {channel.mention}.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    desc = f"New members get pinged in {channel.mention}."
+    if warning:
+        desc += f"\n{warning}"
+    await _prefix_reply(ctx, embed=rnk_success("Autoping on", desc, user=ctx.author))
+
+
+@autoping_prefix.command(name="enable")
+@_prefix_dm_admin()
+async def autoping_enable_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = autoping_state(state)
+    if not cfg.get("channel_id"):
+        await _prefix_reply(ctx, embed=rnk_error(
+            "No channel set", "Set a channel first — `,autoping set #channel`.",
+            user=ctx.author))
+        return
+    cfg["enabled"] = True
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Autoping on", f"New members get pinged in <#{cfg['channel_id']}>.",
+        user=ctx.author))
+
+
+@autoping_prefix.command(name="disable")
+@_prefix_dm_admin()
+async def autoping_disable_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = autoping_state(state)
+    cfg["enabled"] = False
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Autoping off", "New members won't be pinged. Your channel and message are kept.",
+        user=ctx.author))
+
+
+@autoping_prefix.command(name="status")
+@_prefix_dm_admin()
+async def autoping_status_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Autoping", "\n".join(_autoping_status_lines(ctx.guild, state)),
+        user=ctx.author))
 
 
 # -------------------------------------------------------- slash: dmroles ---

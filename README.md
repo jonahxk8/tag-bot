@@ -30,7 +30,7 @@ rnk-discord-bot/
   Procfile          # worker: python bot.py
   railway.json      # startCommand: python bot.py
   .env.example      # DISCORD_TOKEN, optional RNK_DATA_DIR
-  tests/test_rnk.py # 193 offline tests, no token/network needed
+  tests/test_rnk.py # 206 offline tests, no token/network needed
   data/             # created at runtime: per-guild JSON + saved icons
 ```
 
@@ -159,6 +159,25 @@ When someone joins, 🪄 can DM them a custom welcome message. **It's OFF by def
 
 Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (plain number), `{partner}` (blank if unlinked). Max **1500 characters**. If a new member joins a linked server, the DM also adds a fresh 7-day invite link to the partner server — only when the bot can make one. If someone's DMs are closed, the bot logs it and moves on.
 
+## Autoping
+
+When someone joins, 🪄 pings them in a channel. **It's OFF by default.** This is separate from welcome DMs — those go to the member's DMs, autoping posts in a channel — and both can be on at once. Bots are skipped.
+
+```
+/autoping set #welcome
+/autoping set #welcome message:yo {user} welcome to {server} — you're member #{members}!
+/autoping status
+/autoping disable
+```
+
+- `/autoping set #channel [message]` — turns autoping on in that channel. No message = the default: `{user} welcome to {server}!`
+- `/autoping enable` / `/autoping disable` — turn it on/off (channel and message are kept when disabled; `enable` needs a channel set first).
+- `/autoping status` — shows whether it's on, the channel, and the message. It also shows in `/dmsetup` (one "Autoping:" line) and `/dmconfig`.
+- Placeholders: `{user}` (mention — this is what actually pings them), `{name}`, `{server}`, `{members}` / `{memberCount}`. Max **1500 characters**.
+- The ping goes in the message content (so it really pings) with the same text in an invisible embed (`#2B2D31`) with the member's avatar as thumbnail.
+- If the channel was deleted or 🪄 can't send there, nothing crashes — it logs "Autoping failed" via the log channel/webhook so you can pick a new channel.
+- All commands work with the `,` prefix too (`,autoping set #welcome`), bot owner + server owner only.
+
 ## Role-gated welcome DMs — 3-minute admin guide
 
 **The idea:** a new member only gets a welcome DM when they pick (gain) one of your chosen roles. Until then they sit in a pending queue (default **72 hours**, then the entry expires).
@@ -255,6 +274,7 @@ One file per guild — everything is scoped per guild, never leaks across server
   "log_webhooks": {"123": {"id": 111, "token": "..."}}, "log_webhook_warned": {},
   "partner_id": 456, "partner_name": "/room", "network_name": "Fugazi × /room", "announce_channel_id": 789,
   "welcome_dm_enabled": false, "welcome_dm_message": "Welcome to {server}, {user}...",
+  "autoping": {"enabled": false, "channel_id": 123, "message": null},
   "dm": {
     "paused": false,
     "eligible_roles": [111, 222],
@@ -288,6 +308,7 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Bot owner + server owner |
 | `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network (`announce` needs the other owner's approval if it mentions @everyone/@here) | Bot owner + server owner |
 | `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Bot owner + server owner |
+| `/autoping set #channel [message]` / `enable` / `disable` / `status` | Ping new members in a channel when they join (off by default) | Bot owner + server owner |
 | `/dmsetup` | Role-gated DM setup flow — 3 steps + confirm (1 Roles, 2 Message, 3 Settings) | Bot owner + server owner |
 | `/dmroles add` / `remove` / `list` | Eligible roles | Bot owner + server owner |
 | `/dmrequired add` / `remove` / `list` | Required roles (member needs ALL of them) | Bot owner + server owner |
@@ -333,6 +354,7 @@ Manual (live, needs a test server + the bot invited):
 11. **Embeds** — every embed (success, error, warning, announce, DM) shows the invisible `#2B2D31` bar on dark mode.
 12. **Two-person approval** — server owner starts it: `/dmall` → confirm → Elijah gets a DM → Approve → members get it; Deny (or no answer in 10 min) → nothing sends. Same test for `/network announce` with `@everyone` in it. Elijah starting it bypasses approval entirely — confirm alone sends it, and the log notes the bypass. If Elijah owns the server, the confirm step alone sends it. Close the other approver's DMs → the action is cancelled with a clear message.
 13. **Log webhook** — set a log channel with `/icon logchannel #icon-log` → run any command (e.g. `/icon status` won't log, but `/icon start` will) → the log lands in the channel via a webhook named `🪄` (check the message's webhook author, not a plain bot message). Delete that webhook in Discord → run another logging command → 🪄 recreates it on the next log. Remove 🪄's Manage Webhooks permission in the channel → logs keep posting as plain messages, plus one "needs Manage Webhooks" warning. `/logwebhook status` shows active / not active, `/logwebhook test` sends one test log, `/logwebhook refresh` makes a fresh webhook. No webhook URL or token appears in any reply or log.
+14. **Autoping** — `/autoping set #welcome` → a new member joins → they get pinged in #welcome with "{user} welcome to {server}!". Turn it off with `/autoping disable` → joins stop pinging. Delete the #welcome channel → joins keep working, and "Autoping failed" shows in the log channel. `/autoping status` shows on/off, channel, and message; a bot joining is never pinged.
 
 ## Run the tests
 
@@ -341,4 +363,4 @@ pip install -r requirements.txt pytest
 python -m pytest tests/ -v
 ```
 
-No token or network needed — 193 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback, linking a server 🪄 isn't in yet: stored partner name, announce posts locally and reports the partner miss, full activation when 🪄 joins later), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation), owner-only access, two-person approval, per-template required roles, and log webhooks (auto-creation on first log, reuse over plain channel messages, recreation after deletion, fallback + warn-once when creation fails, no webhook token ever printed, denial rate-limiting, DM-sent logging), private `,` replies (DM instead of channel, trigger deleted, closed-DM auto-delete fallback, silent denial for unauthorized users), and the shorter help embed / fewer setup buttons (template required roles merged into the Template popup, redundant "Clear required roles" button removed).
+No token or network needed — 206 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback, linking a server 🪄 isn't in yet: stored partner name, announce posts locally and reports the partner miss, full activation when 🪄 joins later), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation), owner-only access, two-person approval, per-template required roles, and log webhooks (auto-creation on first log, reuse over plain channel messages, recreation after deletion, fallback + warn-once when creation fails, no webhook token ever printed, denial rate-limiting, DM-sent logging), private `,` replies (DM instead of channel, trigger deleted, closed-DM auto-delete fallback, silent denial for unauthorized users), the shorter help embed / fewer setup buttons (template required roles merged into the Template popup, redundant "Clear required roles" button removed), and autoping (off by default, default + custom message rendering, bots skipped, deleted/unreachable channel fails without crashing, fires on member join).

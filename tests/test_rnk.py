@@ -2411,3 +2411,168 @@ def test_authorized_view_uses_stored_guild_for_dm_interactions():
     it_stranger = _fake_interaction(555, 111)
     it_stranger.guild = None
     assert asyncio.run(view.interaction_check(it_stranger)) is False
+
+
+# ------------------------------------------------------------- autoping ----
+
+def test_autoping_off_by_default():
+    state = bot.default_state()
+    assert bot.autoping_state(state) == {"enabled": False, "channel_id": None, "message": None}
+    assert bot.autoping_message(bot.autoping_state(state), "<@5>", "NK", "Fugazi", 142) == "<@5> welcome to Fugazi!"
+
+
+def test_autoping_state_migrates_old_state():
+    # Old saved files have no "autoping" key — defaults fill in, no crash.
+    state = bot.default_state()
+    del state["autoping"]
+    cfg = bot.autoping_state(state)
+    assert cfg == {"enabled": False, "channel_id": None, "message": None}
+    lines = bot._autoping_status_lines(None, state)
+    assert "Autoping: off" in lines and "Channel: not set" in lines
+
+
+def test_autoping_custom_message_placeholders():
+    cfg = {"enabled": True, "channel_id": 10,
+           "message": "yo {name}, welcome to {server} — member #{members}!"}
+    assert bot.autoping_message(cfg, "<@5>", "NK", "Fugazi", 142) == "yo NK, welcome to Fugazi — member #142!"
+
+
+def _fake_autoping_channel(fail=False):
+    import types
+    import discord
+
+    sent = []
+
+    async def send(content=None, embed=None, **kwargs):
+        if fail:
+            class FakeResponse:
+                status = 403
+                reason = "Forbidden"
+            raise discord.Forbidden(FakeResponse(), "Forbidden")
+        sent.append((content, embed))
+        return types.SimpleNamespace(id=1)
+
+    return types.SimpleNamespace(id=10, mention="#welcome", send=send, sent=sent)
+
+
+def _fake_autoping_guild(channel):
+    import types
+    return types.SimpleNamespace(id=111, name="Fugazi", member_count=142,
+                                 get_channel=lambda cid: channel if cid == 10 else None,
+                                 icon=None)
+
+
+def _fake_autoping_member(guild, is_bot=False):
+    import types
+    return types.SimpleNamespace(bot=is_bot, id=5, mention="<@5>", name="NK",
+                                 display_avatar=types.SimpleNamespace(url="https://x/avatar.png"),
+                                 guild=guild, joined_at=None, roles=[])
+
+
+def _state_with_autoping(**kw):
+    state = bot.default_state()
+    bot.autoping_state(state).update({"enabled": True, "channel_id": 10, **kw})
+    return state
+
+
+def test_send_autoping_pings_joining_member():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
+    assert len(channel.sent) == 1
+    content, embed = channel.sent[0]
+    assert content == "<@5>"  # the mention is in the content, so it actually pings
+    assert embed.description == "<@5> welcome to Fugazi!"
+    assert embed.thumbnail.url == "https://x/avatar.png"
+
+
+def test_send_autoping_custom_message():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping(message="yo {name}, welcome to {server} — member #{members}!")
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
+    assert channel.sent[0][1].description == "yo NK, welcome to Fugazi — member #142!"
+
+
+def test_send_autoping_off_by_default_sends_nothing():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = bot.default_state()  # autoping off
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "disabled"
+    assert channel.sent == []
+
+
+def test_send_autoping_skips_bots():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild, is_bot=True)
+    state = _state_with_autoping()
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "bot"
+    assert channel.sent == []
+
+
+def test_send_autoping_deleted_channel_fails_without_crashing():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    # get_channel returns None for the autoping channel — it was deleted.
+    guild.get_channel = lambda cid: None
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "failed"
+    assert channel.sent == []
+
+
+def test_send_autoping_cannot_send_fails_without_crashing():
+    import asyncio
+    channel = _fake_autoping_channel(fail=True)
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "failed"
+
+
+def test_autoping_fires_on_member_join(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    bot.save_state(111, _state_with_autoping())
+    asyncio.run(bot.on_member_join(member))
+    assert len(channel.sent) == 1
+    assert channel.sent[0][1].description == "<@5> welcome to Fugazi!"
+
+
+def test_autoping_commands_registered():
+    group = next((c for c in bot.tree.get_commands() if c.name == "autoping"), None)
+    assert group is not None
+    assert {c.name for c in group.commands} == {"set", "enable", "disable", "status"}
+    prefix = bot.client.all_commands["autoping"]
+    assert {c.name for c in prefix.commands} == {"set", "enable", "disable", "status"}
+
+
+def test_autoping_status_lines_show_channel_and_message():
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    state = _state_with_autoping(message="hi {user}")
+    lines = bot._autoping_status_lines(guild, state)
+    assert "Autoping: on" in lines
+    assert "Channel: #welcome" in lines
+    assert "Message: hi {user}" in lines
+
+
+def test_dm_summary_lines_include_autoping():
+    guild = _FakeGuild([_FakeRole(10, "Verified")])
+    state = _state_with_dm()
+    lines = bot._dm_summary_lines(guild, state)
+    assert len(lines) <= 6
+    assert any(line.startswith("Autoping:") for line in lines)
