@@ -1424,17 +1424,15 @@ def _approval_payload():
             "delay_seconds": 60, "targets": [1, 2, 3]}
 
 
-def test_other_approver_elijah_gets_guild_owner():
-    assert bot.other_approver_id(_fake_guild(111), OWNER) == 111
+def test_other_approver_none_when_elijah_starts_bypass():
+    # Elijah bypasses the two-person rule: no approval DM, whoever
+    # owns the server.
+    assert bot.other_approver_id(_fake_guild(111), OWNER) is None
+    assert bot.other_approver_id(_fake_guild(OWNER), OWNER) is None
 
 
 def test_other_approver_guild_owner_gets_elijah():
     assert bot.other_approver_id(_fake_guild(111), 111) == OWNER
-
-
-def test_other_approver_none_when_elijah_owns_server():
-    # Same person holds both roles: no second person to ask.
-    assert bot.other_approver_id(_fake_guild(OWNER), OWNER) is None
 
 
 def test_other_approver_none_for_random_user_or_no_guild():
@@ -1442,11 +1440,52 @@ def test_other_approver_none_for_random_user_or_no_guild():
     assert bot.other_approver_id(None, OWNER) is None
 
 
+def test_bypasses_approval_only_elijah():
+    assert bot.bypasses_approval(OWNER) is True
+    assert bot.bypasses_approval(111) is False
+    assert bot.bypasses_approval(555) is False
+    assert bot.bypasses_approval(None) is False
+
+
 def test_needs_second_approval():
-    assert bot.needs_second_approval(_fake_guild(111), OWNER) is True
+    assert bot.needs_second_approval(_fake_guild(111), OWNER) is False
     assert bot.needs_second_approval(_fake_guild(111), 111) is True
     assert bot.needs_second_approval(_fake_guild(OWNER), OWNER) is False
     assert bot.needs_second_approval(_fake_guild(111), 555) is False
+
+
+def test_elijah_dmall_needs_no_approval():
+    import asyncio
+    # Elijah starts a mass DM: runs after the confirm step, no
+    # approval DM is ever requested.
+    assert bot.needs_second_approval(_fake_guild(111), OWNER) is False
+    ap, status = asyncio.run(bot._request_approval(
+        _fake_guild(111), bot.default_state(), "dmall",
+        _fake_user(OWNER), _approval_payload()))
+    assert (ap, status) == (None, "no_second_approver")
+
+
+def test_server_owner_dmall_still_needs_elijah_approval():
+    assert bot.needs_second_approval(_fake_guild(111), 111) is True
+    assert bot.other_approver_id(_fake_guild(111), 111) == OWNER
+
+
+def test_elijah_pinging_announce_needs_no_approval():
+    import asyncio
+    # Same gate as /dmall: a pinging announce from Elijah posts
+    # straight after the confirm step.
+    assert bot.contains_ping("@everyone hi") is True
+    assert bot.needs_second_approval(_fake_guild(111), OWNER) is False
+    ap, status = asyncio.run(bot._request_approval(
+        _fake_guild(111), bot.default_state(), "announce",
+        _fake_user(OWNER), {"message": "@everyone hi"}))
+    assert (ap, status) == (None, "no_second_approver")
+
+
+def test_server_owner_pinging_announce_still_needs_elijah_approval():
+    assert bot.contains_ping("@everyone hi") is True
+    assert bot.needs_second_approval(_fake_guild(111), 111) is True
+    assert bot.other_approver_id(_fake_guild(111), 111) == OWNER
 
 
 def test_contains_ping():
@@ -2009,8 +2048,11 @@ def test_dmrole_flow_confirm_shows_role_count_and_approval_note(tmp_path, monkey
     async def respond(embed, view):
         captured.append((embed, view))
 
+    # Server owner starts it: the confirm embed must name Elijah as
+    # the second approver (Elijah himself bypasses the rule — see the
+    # next test).
     asyncio.run(bot._start_dmall_flow(
-        None, guild, _fake_user(OWNER), "hi all", _dmrole_role(), None, None, respond))
+        None, guild, _fake_user(111), "hi all", _dmrole_role(), None, None, respond))
     assert len(captured) == 1
     embed, view = captured[0]
     assert "Confirm broadcast" in embed.title
@@ -2018,6 +2060,7 @@ def test_dmrole_flow_confirm_shows_role_count_and_approval_note(tmp_path, monkey
     assert "**2** members" in embed.description
     assert "Batches: **1** × 10" in embed.description
     assert "Two-person approval" in embed.description
+    assert f"<@{OWNER}>" in embed.description
     assert isinstance(view, bot.BroadcastConfirmView)
     assert view.role.id == 10
     assert view.targets == [1, 4]
@@ -2025,10 +2068,12 @@ def test_dmrole_flow_confirm_shows_role_count_and_approval_note(tmp_path, monkey
     assert bot.dm_state(bot.load_state(999)).get("broadcasts") == {}
 
 
-def test_dmrole_flow_same_person_needs_no_second_approval(tmp_path, monkeypatch):
+def test_dmrole_flow_elijah_bypasses_approval(tmp_path, monkeypatch):
     import asyncio
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    guild = _dmrole_guild(OWNER, [_dmrole_member(1, [10])])
+    # Elijah starts it in someone else's server: he bypasses the
+    # two-person rule, so the confirm embed has no approval note.
+    guild = _dmrole_guild(111, [_dmrole_member(1, [10])])
     captured = []
 
     async def respond(embed, view):

@@ -668,11 +668,13 @@ def broadcast_progress(broadcast: dict) -> dict:
 
 # ------------------------------------------- two-person approval --------
 # Dangerous actions (mass DMs, and any network announce that pings
-# @everyone/@here) need BOTH authorized people to agree: Elijah
-# (OWNER_ID) and the server owner. One of them starts it, the bot DMs
-# the other one, and nothing runs until the other one taps Approve.
-# If the same person is both (Elijah owns the server), the existing
-# confirm step alone is enough — there is no second person to ask.
+# @everyone/@here) normally need BOTH authorized people to agree: the
+# server owner starts it, the bot DMs Elijah (OWNER_ID), and nothing
+# runs until he taps Approve. EXCEPTION: Elijah himself bypasses the
+# rule — when he starts one, the confirm step alone is enough and no
+# approval DM is sent (the bypass is logged). If the same person is
+# both (Elijah owns the server), the existing confirm step alone is
+# enough too — there is no second person to ask.
 # An approval is a record in state (dm['pending_approvals']); the
 # action is only ever started from an 'approved' record, never from
 # the request itself, so a pending/denied/expired approval — including
@@ -684,10 +686,21 @@ APPROVAL_TIMEOUT_SECONDS = APPROVAL_TIMEOUT_MINUTES * 60
 _PING_RE = re.compile(r"@everyone|@here", re.IGNORECASE)
 
 
+def bypasses_approval(initiator_id) -> bool:
+    """True when the initiator skips the two-person rule entirely:
+    Elijah (OWNER_ID) bypasses it. Anyone else — including the
+    server owner — still needs the other approver."""
+    try:
+        return int(initiator_id) == OWNER_ID
+    except (TypeError, ValueError):
+        return False
+
+
 def other_approver_id(guild, initiator_id):
-    """The OTHER approver for a dangerous action, or None when there
-    is no second person: Elijah IS the server owner, or the initiator
-    isn't an approver at all. guild may be None -> None."""
+    """The OTHER approver for a dangerous action, or None when no
+    approval is needed: Elijah bypasses the rule, Elijah IS the
+    server owner (no second person), or the initiator isn't an
+    approver at all. guild may be None -> None."""
     if guild is None or initiator_id is None:
         return None
     owner_id = getattr(guild, "owner_id", None)
@@ -695,7 +708,7 @@ def other_approver_id(guild, initiator_id):
         return None
     initiator = int(initiator_id)
     if initiator == OWNER_ID:
-        return None if int(owner_id) == OWNER_ID else int(owner_id)
+        return None  # Elijah bypasses the two-person rule.
     if initiator == int(owner_id):
         return OWNER_ID
     return None
@@ -1731,8 +1744,8 @@ async def icon_help(interaction: discord.Interaction):
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
                  "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart\n"
-                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM (Elijah bypasses the second approval), batches of 10, 60s apart\n"
+                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval (Elijah bypasses it)", False),
                 ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
                  "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
@@ -2168,6 +2181,14 @@ async def network_announce(interaction: discord.Interaction, message: str,
             await _log_dm(interaction.guild, state, "Approval failed",
                           f"Announcement by <@{interaction.user.id}> cancelled — couldn't DM <@{ap['approver_id']}> for approval ({reason}).")
         return
+    if contains_ping(message) and bypasses_approval(interaction.user.id):
+        # Elijah bypasses the two-person rule: a pinging announce
+        # from him posts straight after the confirm step, no
+        # approval DM — but the bypass is logged.
+        await send_log(interaction.guild, state, "Approval bypassed (bot owner)",
+                       "Announcement mentioning @everyone/@here — two-person approval bypassed (bot owner).",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     where, error = await _post_announce(interaction.guild, state, message, here)
     if error == "couldn't post here":
         await interaction.followup.send(embed=rnk_error(
@@ -4848,15 +4869,20 @@ class BroadcastConfirmView(_AuthorizedView):
                    "batch_size": int(self.batch_size), "delay_seconds": int(self.delay_seconds),
                    "targets": [int(t) for t in self.targets]}
         if not needs_second_approval(interaction.guild, interaction.user.id):
-            # One person is both approvers (Elijah owns the server) —
-            # the confirm step alone is enough, no DM needed.
+            # No second approval needed: either Elijah bypasses the
+            # two-person rule, or one person is both approvers
+            # (Elijah owns the server) — the confirm step alone is
+            # enough, no approval DM is sent.
             bid = _create_broadcast_record(interaction.guild_id, self.author.id, payload)
             _broadcast_tasks[interaction.guild_id] = asyncio.create_task(_run_broadcast(interaction.guild_id, bid))
             state = load_state(interaction.guild_id)
             prog = broadcast_progress(((dm_state(state).get("broadcasts") or {}).get(bid) or {}))
+            bypass_note = ("two-person approval bypassed (bot owner)"
+                           if bypasses_approval(interaction.user.id)
+                           else "no second approver — one person is both")
             await send_log(interaction.guild, state, "Broadcast started",
                            f"Broadcast **{bid}** is sending to {prog['total']} members in "
-                           f"{prog['batches_total']} batches (no second approver — one person is both).",
+                           f"{prog['batches_total']} batches ({bypass_note}).",
                            actor=interaction.user,
                            channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
             await interaction.response.edit_message(embed=rnk_success(
@@ -4942,7 +4968,7 @@ async def _start_dmall_flow(interaction_or_ctx, guild, author, message, role, ba
     await respond(embed, BroadcastConfirmView(guild, cleaned, role, batch, delay, targets, skipped, author))
 
 
-@tree.command(name="dmall", description="Broadcast a DM to all members, or one role — confirm first, then the other owner approves")
+@tree.command(name="dmall", description="Broadcast a DM to all members, or one role — confirm first (Elijah bypasses the second approval)")
 @app_commands.describe(message="The DM text (max 1500 chars)",
                         role="Optional role — only members with this role get it",
                         batch_size="Members per batch, 1-25 (default 10)",
@@ -4987,7 +5013,7 @@ async def dmall_prefix(ctx: commands.Context, *, args: str = ""):
 # /dmallstatus / /dmallcancel / /dmallresume controls. No second
 # mass-DM system: _start_dmall_flow does all the work with role set.
 
-@tree.command(name="dmrole", description="DM everyone with one role a custom message — confirm first, then the other owner approves")
+@tree.command(name="dmrole", description="DM everyone with one role a custom message — confirm first (Elijah bypasses the second approval)")
 @app_commands.describe(role="The role — only members with this role get the DM",
                         message="The DM text (max 1500 chars)",
                         batch_size="Members per batch, 1-25 (default 10)",
@@ -5287,8 +5313,8 @@ async def help_prefix(ctx: commands.Context):
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
                  "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart\n"
-                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM (Elijah bypasses the second approval), batches of 10, 60s apart\n"
+                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval (Elijah bypasses it)", False),
                 ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
                  "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "

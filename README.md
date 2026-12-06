@@ -203,10 +203,10 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 /dmrole @female the $500 giveaway ends tonight — get your entries in!
 ```
 
-It DMs every non-bot member with that role, and goes through the exact same steps as `/dmall`: confirm embed showing the role and exact member count, then two-person approval (the other owner approves it in DM), then batches of 10, 60s apart. The same `/dmallstatus` / `/dmallcancel` / `/dmallresume` controls work for it. Prefix: `,dmrole @female <message>`.
+It DMs every non-bot member with that role, and goes through the exact same steps as `/dmall`: confirm embed showing the role and exact member count, then two-person approval (the other owner approves it in DM — Elijah bypasses it), then batches of 10, 60s apart. The same `/dmallstatus` / `/dmallcancel` / `/dmallresume` controls work for it. Prefix: `,dmrole @female <message>`.
 
 - **Confirm first:** nothing sends until you tap **Confirm** on an ephemeral embed showing exactly how many members will be targeted (after filtering), how many batches, estimated time, and the flagging warning. **Cancel** discards it.
-- **Two-person approval:** after you confirm, the bot DMs the *other* owner (Elijah or the server owner — whichever one didn't start it) with the full details and **Approve** / **Deny** buttons. Nothing sends until they tap **Approve**. Deny, no answer in 10 minutes, or undeliverable DM = cancelled, nothing sent. If Elijah *is* the server owner, there's no second person, so the confirm step alone is enough. See "Two-person approval" below.
+- **Two-person approval:** after you confirm, the bot DMs the *other* owner with the full details and **Approve** / **Deny** buttons — unless **Elijah** started it: his user ID bypasses the two-person rule, so his broadcasts run straight after the confirm step (the bypass is logged). Nothing sends until the approver taps **Approve**. Deny, no answer in 10 minutes, or undeliverable DM = cancelled, nothing sent. If Elijah *is* the server owner, there's no second person, so the confirm step alone is enough. See "Two-person approval" below.
 - **Targeting:** all non-bot members by default; optional `[role]` limits it to that role. Bots are skipped. Members with closed DMs are skipped and counted as failed.
 - **Limits:** cap **500 members** per broadcast (split by role if more). Defaults: batch **10**, delay **60s** between batches, ~**2s** between sends inside a batch. `batch_size` 1–25, `delay_seconds` 30–300. On 429, the queue respects `retry_after` and pauses.
 - **Progress:** live summary per batch in the log channel (sent / failed / remaining, batch X of Y), plus a final summary — not one message per user.
@@ -215,7 +215,7 @@ It DMs every non-bot member with that role, and goes through the exact same step
 
 ## Two-person approval (dangerous actions)
 
-Dangerous actions need **both** authorized people to agree — Elijah (the bot owner) **and** the server owner. One of them starts it, the bot DMs the other one, and nothing runs until the other one taps **Approve**.
+Dangerous actions need **both** authorized people to agree — Elijah (the bot owner) **and** the server owner — **unless Elijah starts it**: his user ID (`763299524789141525`) bypasses the two-person rule, so his actions run straight after the normal confirm step with no approval DM and no waiting (the bypass is logged as "two-person approval bypassed (bot owner)"). When the **server owner** starts one, the bot DMs Elijah, and nothing runs until he taps **Approve**.
 
 **What's gated:**
 - **`/dmall` (mass DM)** — every broadcast, after the normal confirm step. The approval DM shows who started it, which server, the exact message, how many members it reaches, batches and estimated time.
@@ -229,8 +229,9 @@ Dangerous actions need **both** authorized people to agree — Elijah (the bot o
 4. **Expiry:** no answer in **10 minutes** → the request expires, nothing sends, and you're told. The approval DM can also just time out on its own.
 5. **DMs closed:** if the other approver's DMs are closed (or the approval DM can't be delivered at all), the action is cancelled and you're told plainly that the approval DM couldn't be delivered.
 6. **Same person:** if Elijah *is* the server owner, there's no second person — the normal confirm step alone is enough, no DM.
-7. **Restarts:** pending approvals are stored per server and expire — a bot restart marks any still-pending approval expired, so a stale approval can never run later on its own.
-8. **Logging:** the request, approval, denial, expiry, and failed delivery are all logged to the log channel, and the initiator gets a DM with the outcome.
+7. **Elijah's bypass:** when Elijah starts a dangerous action, the two-person rule doesn't apply at all — no approval DM is sent to the server owner, and the action runs after the confirm step. The log entry notes "two-person approval bypassed (bot owner)". The server owner starting the same action still needs Elijah's approval (steps 1–5 above).
+8. **Restarts:** pending approvals are stored per server and expire — a bot restart marks any still-pending approval expired, so a stale approval can never run later on its own.
+9. **Logging:** the request, approval, denial, expiry, and failed delivery are all logged to the log channel, and the initiator gets a DM with the outcome.
 
 **Not gated:** icon rotation, `/dmsetup`, templates, status commands, and one-person welcome DMs — only the two dangerous actions above. `/dmallresume` resumes a broadcast that was already approved, so it doesn't ask again.
 
@@ -322,7 +323,7 @@ Manual (live, needs a test server + the bot invited):
 9. **Mass DM** — `/dmall` to a small role → confirm embed shows the count/batches/ETA → Confirm → members get it in batches; `/dmallstatus` shows progress; `/dmallcancel` then `/dmallresume` sends only the remainder.
 10. **Network name** — `/network name My Net` (or the `/dmsetup` button) → `/network status` title, announce embeds, and the join-DM footer all show `My Net`; `clear` goes back to `Server A × Server B`.
 11. **Embeds** — every embed (success, error, warning, announce, DM) shows the invisible `#2B2D31` bar on dark mode.
-12. **Two-person approval** — with two different approvers (Elijah + a different server owner): `/dmall` → confirm → the other owner gets a DM → Approve → members get it; Deny (or no answer in 10 min) → nothing sends. Same test for `/network announce` with `@everyone` in it. If Elijah owns the server, the confirm step alone sends it. Close the other approver's DMs → the action is cancelled with a clear message.
+12. **Two-person approval** — server owner starts it: `/dmall` → confirm → Elijah gets a DM → Approve → members get it; Deny (or no answer in 10 min) → nothing sends. Same test for `/network announce` with `@everyone` in it. Elijah starting it bypasses approval entirely — confirm alone sends it, and the log notes the bypass. If Elijah owns the server, the confirm step alone sends it. Close the other approver's DMs → the action is cancelled with a clear message.
 13. **Log webhook** — set a log channel with `/icon logchannel #icon-log` → run any command (e.g. `/icon status` won't log, but `/icon start` will) → the log lands in the channel via a webhook named `🪄` (check the message's webhook author, not a plain bot message). Delete that webhook in Discord → run another logging command → 🪄 recreates it on the next log. Remove 🪄's Manage Webhooks permission in the channel → logs keep posting as plain messages, plus one "needs Manage Webhooks" warning. `/logwebhook status` shows active / not active, `/logwebhook test` sends one test log, `/logwebhook refresh` makes a fresh webhook. No webhook URL or token appears in any reply or log.
 
 ## Run the tests
