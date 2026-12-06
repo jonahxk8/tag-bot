@@ -535,6 +535,91 @@ def validate_partner_id(value, this_guild_id) -> int:
     return partner_id
 
 
+_INVITE_URL_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?"
+    r"(?:discord\.gg|discord\.com/invite|discordapp\.com/invite)"
+    r"/([A-Za-z0-9\-_]+)/?$")
+_BARE_INVITE_CODE_RE = re.compile(r"^[A-Za-z0-9\-_]{2,32}$")
+
+
+def extract_invite_code(value) -> str | None:
+    """Pull a Discord invite code out of user input, or return None.
+
+    Accepts discord.gg/<code>, discord.com/invite/<code>,
+    discordapp.com/invite/<code> (with or without https://, with or
+    without a trailing slash), and a bare code like "room". A plain
+    numeric server ID is NOT an invite code — that stays the ID path."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    # Strip a query string / fragment (e.g. discord.gg/room?x=1).
+    text = text.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    m = _INVITE_URL_RE.match(text)
+    if m:
+        return m.group(1)
+    if _BARE_INVITE_CODE_RE.match(text) and not text.isdigit():
+        return text
+    return None
+
+
+def classify_network_target(value, this_guild_id):
+    """Work out what the user pasted into /network link.
+
+    Returns ("id", partner_id) for a numeric server ID (validated the
+    same way as before, self-link included) or ("invite", code) for an
+    invite link / bare invite code. Raises ValueError for anything
+    that is neither."""
+    if value is None or not str(value).strip():
+        raise ValueError("Paste an invite link to the other server "
+                         "(e.g. https://discord.gg/room) or its server ID.")
+    code = extract_invite_code(value)
+    if code is not None:
+        return ("invite", code)
+    try:
+        return ("id", validate_partner_id(value, this_guild_id))
+    except ValueError:
+        raise ValueError("That doesn't look like an invite link or a server ID — "
+                         "paste an invite link (e.g. https://discord.gg/room) "
+                         "or the other server's ID.")
+
+
+async def resolve_network_target(value, this_guild_id, fetch_invite=None):
+    """Turn /network link input into a partner guild ID.
+
+    A numeric ID is returned as-is (after validation). An invite link
+    is resolved with fetch_invite (defaults to client.fetch_invite)
+    and the invite's guild ID is returned. Every failure raises
+    ValueError with a user-facing message — never a crash, never a
+    raw Discord error."""
+    kind, data = classify_network_target(value, this_guild_id)
+    if kind == "id":
+        return data
+    fetch = fetch_invite or client.fetch_invite
+    try:
+        invite = await fetch(data)
+    except discord.NotFound:
+        raise ValueError("That invite link is invalid or expired — make a fresh "
+                         "invite in the other server and try again.")
+    except discord.Forbidden:
+        raise ValueError("I can't use that invite — it may be for a private "
+                         "server I'm not allowed to see.")
+    except discord.HTTPException:
+        raise ValueError("Couldn't check that invite right now — try again in a minute.")
+    except Exception:
+        raise ValueError("Couldn't check that invite right now — try again in a minute.")
+    guild = getattr(invite, "guild", None)
+    if guild is None:
+        raise ValueError("That invite isn't for a server — paste an invite "
+                         "to the other server, not a group DM or friend invite.")
+    partner_id = int(guild.id)
+    if partner_id == this_guild_id:
+        raise ValueError("You can't link a server to itself — paste an invite "
+                         "to the *other* server.")
+    return partner_id
+
+
 def network_display_name(custom_name, this_name, partner_name) -> str:
     """Network name: the custom name if one is set, otherwise the two
     server names joined with ' × ', or just this server's name if
@@ -1075,7 +1160,7 @@ async def icon_help(interaction: discord.Interaction):
                  "Add at least 2, then `/icon start 30` — rotates every 30 minutes", False),
                 ("Change it live", "`/icon interval 15` or `/icon mode random`\n"
                  "`/icon stop` to pause, `/icon status` to check", False),
-                ("Network", "`/network link <server_id>` links two servers\n"
+                ("Network", "`/network link <invite link or server ID>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, templates, timeout, log channel, network name", False),
@@ -1174,20 +1259,20 @@ async def _make_partner_invite(partner_guild: discord.Guild):
 
 
 @network.command(name="link", description="Link this server to a partner server")
-@app_commands.describe(server_id="The other server's ID — Server Settings > Copy Server ID")
+@app_commands.describe(target="Invite link to the other server (e.g. https://discord.gg/room) or its server ID")
 @app_commands.checks.has_permissions(manage_guild=True)
-async def network_link(interaction: discord.Interaction, server_id: str):
+async def network_link(interaction: discord.Interaction, target: str):
     try:
-        partner_id = validate_partner_id(server_id, interaction.guild_id)
+        partner_id = await resolve_network_target(target, interaction.guild_id)
     except ValueError as e:
         await interaction.response.send_message(embed=rnk_error(
-            "Invalid server ID", str(e), user=interaction.user), ephemeral=True)
+            "Can't link that server", str(e), user=interaction.user), ephemeral=True)
         return
     partner_guild = client.get_guild(partner_id)
     if partner_guild is None:
         await interaction.response.send_message(embed=rnk_error(
             "Server not found",
-            "I can't see that server — invite rnk to it first, then double-check the ID.",
+            "I got the server from that link, but I'm not in it yet — invite rnk to it first, then run `/network link` again.",
             user=interaction.user), ephemeral=True)
         return
     state = _state(interaction)
@@ -1246,7 +1331,7 @@ async def network_status(interaction: discord.Interaction):
     elif partner_guild:
         partner_line = f"**{partner_guild.name}** (ID `{partner_guild.id}`)"
     else:
-        partner_line = "Not linked — use `/network link <server_id>`."
+        partner_line = "Not linked — use `/network link` with an invite link or server ID."
     announce_id = state.get("announce_channel_id")
     announce_ch = interaction.guild.get_channel(announce_id) if announce_id else None
     announce_line = announce_ch.mention if announce_ch else "Not set (posts go to the channel you run the command in)"
@@ -1314,7 +1399,7 @@ async def network_announce(interaction: discord.Interaction, message: str,
     if not partner_guild:
         await interaction.followup.send(embed=rnk_error(
             "No partner linked",
-            "No partner linked (or I can't see it). Link one first with `/network link <server_id>`.",
+            "No partner linked (or I can't see it). Link one first with `/network link` — paste an invite link or a server ID.",
             user=interaction.user), ephemeral=True)
         return
     here = channel or interaction.channel
@@ -2997,7 +3082,7 @@ async def help_prefix(ctx: commands.Context):
                  "Add at least 2, then `/icon start 30` — rotates every 30 minutes", False),
                 ("Change it live", "`/icon interval 15` or `/icon mode random`\n"
                  "`/icon stop` to pause, `/icon status` to check", False),
-                ("Network", "`/network link <server_id>` links two servers\n"
+                ("Network", "`/network link <invite link or server ID>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, templates, timeout, log channel, network name", False),

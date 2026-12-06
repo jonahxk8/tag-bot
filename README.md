@@ -28,7 +28,7 @@ rnk-discord-bot/
   Procfile          # worker: python bot.py
   railway.json      # startCommand: python bot.py
   .env.example      # DISCORD_TOKEN, optional RNK_DATA_DIR
-  tests/test_rnk.py # 65 offline tests, no token/network needed
+  tests/test_rnk.py # 79 offline tests, no token/network needed
   data/             # created at runtime: per-guild JSON + saved icons
 ```
 
@@ -88,8 +88,8 @@ Link two servers so they act as one network: post an announcement in both at onc
 ### Setup order
 
 1. **Invite rnk to both servers** with the URL from step 1 above.
-2. **Copy the other server's ID** (Developer Mode ON: Discord Settings → Advanced → Developer Mode. Then Server Settings → tap the server name → **Copy Server ID**).
-3. **In Fugazi**, run `/network link <paste the /room server ID>`. That's it — the link works both ways.
+2. **Make an invite link to the other server** (in /room: tap the server name → **Invite** — or just copy any `discord.gg/...` invite link for it). A server ID works too as a fallback (Developer Mode ON: Discord Settings → Advanced → Developer Mode. Then Server Settings → tap the server name → **Copy Server ID**).
+3. **In Fugazi**, run `/network link https://discord.gg/room` (paste the invite link — `discord.gg/room`, `discord.com/invite/room`, or just the code `room` all work). That's it — the link works both ways.
 4. **In each server**, run `/network channel #announcements` to pick where network posts land. If you skip this, partner posts go to that server's system channel, or the first channel the bot can send in.
 5. Set the network name: `/network name Fugazi × /room` — or use the **"Set network name" button in `/dmsetup`** (same setting, wherever you find it first). `/network name clear` resets to the default (`Fugazi × /room` — the two server names joined). The custom name is used everywhere: the `/network status` title, the announce embed title/footer, and the join-DM footer when linked (e.g. `rnk • Fugazi × /room`).
 6. Check it with `/network status` in either server.
@@ -102,7 +102,7 @@ Link two servers so they act as one network: post an announcement in both at onc
 
 | Command | What it does | Who can use it |
 |---|---|---|
-| `/network link <server_id>` | Link this server to a partner server (bot must be in both) | Manage Server |
+| `/network link <invite link or server ID>` | Link this server to a partner server — paste an invite link (e.g. `https://discord.gg/room`) or a server ID (bot must be in both) | Manage Server |
 | `/network unlink` | Remove the link | Manage Server |
 | `/network status` | Title = network name; partner, announce channel | Anyone |
 | `/network name <name>` | Custom network name — or `clear` to reset | Manage Server |
@@ -260,4 +260,4 @@ pip install -r requirements.txt pytest
 python -m pytest tests/ -v
 ```
 
-No token or network needed — 65 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation, old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup), and broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation).
+No token or network needed — 79 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup), and broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation).

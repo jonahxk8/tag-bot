@@ -344,6 +344,119 @@ def test_validate_partner_id_rejects_self_link():
         bot.validate_partner_id("111", 111)
 
 
+def test_extract_invite_code_url_forms():
+    assert bot.extract_invite_code("https://discord.gg/room") == "room"
+    assert bot.extract_invite_code("http://discord.gg/room") == "room"
+    assert bot.extract_invite_code("discord.gg/room") == "room"
+    assert bot.extract_invite_code("https://www.discord.gg/room/") == "room"
+    assert bot.extract_invite_code("https://discord.com/invite/room") == "room"
+    assert bot.extract_invite_code("https://discordapp.com/invite/room") == "room"
+    assert bot.extract_invite_code("discord.com/invite/AbC-123_x") == "AbC-123_x"
+    assert bot.extract_invite_code("https://discord.gg/room?x=1") == "room"
+
+
+def test_extract_invite_code_bare_code_and_id():
+    assert bot.extract_invite_code("room") == "room"
+    assert bot.extract_invite_code("  room  ") == "room"
+    # A plain numeric ID is not an invite code — it stays the ID path.
+    assert bot.extract_invite_code("123456789") is None
+    assert bot.extract_invite_code("https://example.com/room") is None
+    assert bot.extract_invite_code("") is None
+    assert bot.extract_invite_code(None) is None
+
+
+def test_classify_network_target_invite_and_id():
+    assert bot.classify_network_target("https://discord.gg/room", 111) == ("invite", "room")
+    assert bot.classify_network_target("discord.com/invite/room", 111) == ("invite", "room")
+    assert bot.classify_network_target("room", 111) == ("invite", "room")
+    assert bot.classify_network_target("123456789", 111) == ("id", 123456789)
+    assert bot.classify_network_target("  123456789  ", 111) == ("id", 123456789)
+
+
+def test_classify_network_target_rejects_garbage():
+    for bad in ("", "   ", "not a link!!", "https://example.com/room", None):
+        with pytest.raises(ValueError):
+            bot.classify_network_target(bad, 111)
+
+
+def _fake_invite(guild_id):
+    import types
+    guild = types.SimpleNamespace(id=guild_id)
+    return types.SimpleNamespace(guild=guild)
+
+
+def _failing_fetch(*args, **kwargs):
+    raise AssertionError("fetch_invite must not be called for a plain server ID")
+
+
+def test_resolve_network_target_plain_id_needs_no_fetch():
+    import asyncio
+    assert asyncio.run(bot.resolve_network_target(
+        "123456789", 111, fetch_invite=_failing_fetch)) == 123456789
+
+
+def test_resolve_network_target_invite_resolves_to_guild_id():
+    import asyncio
+
+    async def fake_fetch(code):
+        assert code == "room"
+        return _fake_invite(999)
+
+    assert asyncio.run(bot.resolve_network_target(
+        "https://discord.gg/room", 111, fetch_invite=fake_fetch)) == 999
+
+
+def test_resolve_network_target_invite_self_link_rejected():
+    import asyncio
+
+    async def fake_fetch(code):
+        return _fake_invite(111)
+
+    with pytest.raises(ValueError, match="itself"):
+        asyncio.run(bot.resolve_network_target(
+            "https://discord.gg/room", 111, fetch_invite=fake_fetch))
+
+
+def test_resolve_network_target_invite_without_guild_rejected():
+    import asyncio
+    import types
+
+    async def fake_fetch(code):
+        return types.SimpleNamespace(guild=None)
+
+    with pytest.raises(ValueError, match="isn't for a server"):
+        asyncio.run(bot.resolve_network_target(
+            "https://discord.gg/room", 111, fetch_invite=fake_fetch))
+
+
+def test_resolve_network_target_invite_failures_are_clean_errors():
+    import asyncio
+    import discord
+
+    class FakeResponse:
+        status = 404
+        reason = "Not Found"
+
+    async def not_found(code):
+        raise discord.NotFound(FakeResponse(), "Unknown Invite")
+
+    async def forbidden(code):
+        raise discord.Forbidden(FakeResponse(), "Forbidden")
+
+    async def http_error(code):
+        raise discord.HTTPException(FakeResponse(), "boom")
+
+    with pytest.raises(ValueError, match="invalid or expired"):
+        asyncio.run(bot.resolve_network_target(
+            "https://discord.gg/nope", 111, fetch_invite=not_found))
+    with pytest.raises(ValueError, match="can't use that invite"):
+        asyncio.run(bot.resolve_network_target(
+            "https://discord.gg/nope", 111, fetch_invite=forbidden))
+    with pytest.raises(ValueError, match="try again in a minute"):
+        asyncio.run(bot.resolve_network_target(
+            "https://discord.gg/nope", 111, fetch_invite=http_error))
+
+
 def test_network_display_name():
     assert bot.network_display_name("My Network", "Fugazi", "/room") == "My Network"
     assert bot.network_display_name(None, "Fugazi", "/room") == "Fugazi × /room"
