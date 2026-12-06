@@ -358,10 +358,26 @@ def select_dm_template(dm: dict, member_role_ids, role_names: dict = None):
     eligible = (dm or {}).get("eligible_roles") or []
     templates = (dm or {}).get("templates") or {}
     member_set = set(int(r) for r in (member_role_ids or []))
+    fallback = None  # first eligible role the member has, for the default template
     for role_id in eligible:
         if int(role_id) in member_set:
-            tpl = templates.get(str(role_id))
-            return (tpl, int(role_id), role_names.get(int(role_id), ""))
+            entry = templates.get(str(role_id))
+            if entry is None:
+                # No custom template for this role — default, as before.
+                return (None, int(role_id), role_names.get(int(role_id), ""))
+            text = template_text(entry)
+            if text is None:
+                # Template entry exists but has no text yet — default.
+                return (None, int(role_id), role_names.get(int(role_id), ""))
+            if fallback is None:
+                fallback = (None, int(role_id), role_names.get(int(role_id), ""))
+            if template_required_roles_met(entry, member_set):
+                return (text, int(role_id), role_names.get(int(role_id), ""))
+            # This template's required roles aren't met — fall through
+            # to the next eligible template by priority, then default.
+            continue
+    if fallback is not None:
+        return fallback
     return (None, None, "")
 
 
@@ -374,6 +390,80 @@ def required_roles_met(dm: dict, member_role_ids) -> bool:
         return True
     member_set = set(int(r) for r in (member_role_ids or []))
     return all(int(r) in member_set for r in required)
+
+
+# ------------------------------------------- per-template required roles ---
+# A template entry in dm['templates'] is either a plain string (the old
+# format — still fully supported) or a dict:
+#   {"text": "<message>", "required_roles": [role_id, ...]}
+# required_roles is an AND gate for THAT template only: the template
+# only applies when the member has ALL of them. The global
+# dm['required_roles'] gate still runs first and is unchanged.
+
+DM_MAX_TEMPLATE_REQUIRED_ROLES = DM_MAX_REQUIRED_ROLES  # 5
+
+
+def template_text(entry):
+    """The message text of a template entry (str or dict), or None."""
+    if entry is None:
+        return None
+    if isinstance(entry, dict):
+        return entry.get("text")
+    return str(entry)
+
+
+def template_required_roles(entry) -> list:
+    """The required-role IDs attached to a template entry (str or
+    dict). Old plain-string templates have none."""
+    if isinstance(entry, dict):
+        return [int(r) for r in (entry.get("required_roles") or [])]
+    return []
+
+
+def template_required_roles_met(entry, member_role_ids) -> bool:
+    """True when the member has EVERY role this template requires.
+    No required roles = always applies (old behaviour)."""
+    required = template_required_roles(entry)
+    if not required:
+        return True
+    member_set = set(int(r) for r in (member_role_ids or []))
+    return all(int(r) in member_set for r in required)
+
+
+def set_template_text(dm: dict, key, text: str):
+    """Store template text for key (str(role_id) or 'default'),
+    keeping any required roles already attached to that template."""
+    templates = dm.setdefault("templates", {})
+    required = template_required_roles(templates.get(str(key)))
+    if required:
+        templates[str(key)] = {"text": text, "required_roles": required}
+    else:
+        templates[str(key)] = text
+    return templates[str(key)]
+
+
+def set_template_required_roles(dm: dict, key, role_ids) -> list:
+    """Attach required roles (AND gate, cap 5) to a template. Creates
+    the template entry if it has no text yet (text None = the default
+    message is used until text is set). An empty list clears the
+    gate for that template. Returns the stored list."""
+    templates = dm.setdefault("templates", {})
+    required = [int(r) for r in (role_ids or [])][:DM_MAX_TEMPLATE_REQUIRED_ROLES]
+    text = template_text(templates.get(str(key)))
+    if required:
+        templates[str(key)] = {"text": text, "required_roles": required}
+    elif text is not None:
+        templates[str(key)] = text
+    else:
+        templates.pop(str(key), None)
+    return required
+
+
+def get_template_required_roles(dm: dict, key) -> list:
+    """Required-role IDs attached to one template (str(role_id) or
+    'default'). Old plain-string templates return []."""
+    templates = (dm or {}).get("templates") or {}
+    return template_required_roles(templates.get(str(key)))
 
 
 def shared_eligible_role_ids(local_eligible, local_roles, partner_eligible,
@@ -1359,7 +1449,8 @@ async def icon_help(interaction: discord.Interaction):
                 ("Network", "`/network link <invite link or server ID>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
-                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name", False),
+                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
+                 "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
                 ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
@@ -1851,6 +1942,22 @@ def _default_dm_template(state: dict, partner_name):
     return state.get("welcome_dm_message") or default_welcome_message(partner_name)
 
 
+def _default_dm_template_for(state: dict, partner_name, member_role_ids=None):
+    """Default template for a specific member: the custom default
+    text only applies if the member has ALL of the default
+    template's own required roles (if any). Otherwise they fall
+    through to the built-in welcome message. member_role_ids None
+    = no member context (config/preview) — show the custom default."""
+    dm = dm_state(state)
+    default_entry = (dm.get("templates") or {}).get("default")
+    text = template_text(default_entry)
+    if member_role_ids is not None and not template_required_roles_met(default_entry, member_role_ids):
+        return default_welcome_message(partner_name)
+    if text is not None:
+        return text
+    return _default_dm_template(state, partner_name)
+
+
 def _effective_eligible_ids(guild, state) -> list:
     """Eligible role IDs in this guild, honouring /network sharedroles:
     when ON and servers are linked, eligible roles are matched by NAME
@@ -1904,7 +2011,10 @@ def _choose_dm_for_member(guild, state, member):
                 for pid in (partner_dm.get("eligible_roles") or []):
                     prole = partner_guild.get_role(int(pid))
                     if prole and prole.name == role_name:
-                        tpl = (partner_dm.get("templates") or {}).get(str(pid))
+                        pentry = (partner_dm.get("templates") or {}).get(str(pid))
+                        ptext = template_text(pentry)
+                        if ptext is not None and template_required_roles_met(pentry, member_roles):
+                            tpl = ptext
                         break
         return tpl, role_id, role_name
     # Gate met but no eligible role: required roles are the trigger.
@@ -1957,7 +2067,8 @@ async def _send_gated_dm(guild, member, role_id=None, role_name=""):
     tpl, rid, rname = _choose_dm_for_member(guild, state, member)
     if rid is None:
         return "no_role"
-    template = tpl if tpl is not None else _default_dm_template(state, partner_name)
+    member_roles = [int(r.id) for r in getattr(member, "roles", [])]
+    template = tpl if tpl is not None else _default_dm_template_for(state, partner_name, member_roles)
     text, had_ping = _render_gated_dm(guild, state, member, template, rname, partner_name)
     footer = dm.get("custom_footer") or None
     icon_url = guild.icon.url if getattr(guild, "icon", None) else None
@@ -2218,11 +2329,18 @@ def _dm_config_lines(guild, state) -> list:
     roles = [f"<@&{r}> ({names.get(int(r), '?')})" for r in dm.get("eligible_roles") or []]
     required = [f"<@&{r}> ({names.get(int(r), '?')})" for r in dm.get("required_roles") or []]
     templates = dm.get("templates") or {}
-    default_tpl = templates.get("default") or _default_dm_template(state, _partner_name(state))
+    default_tpl = template_text(templates.get("default")) or _default_dm_template(state, _partner_name(state))
+    tpl_req = []
+    for k in ["default"] + [k for k in templates if k != "default"]:
+        req = get_template_required_roles(dm, k)
+        if req:
+            label = "default" if k == "default" else names.get(int(k), k)
+            tpl_req.append(f"{label}: needs all of " + ", ".join(f"<@&{r}>" for r in req))
     lines = [
         f"Paused: {'yes' if dm.get('paused') else 'no'}",
         f"Eligible roles ({len(roles)}): " + (", ".join(roles) if roles else "none set"),
         f"Required roles (all needed): " + (", ".join(required) if required else "none — any eligible role triggers"),
+        f"Template requirements: " + ("; ".join(tpl_req) if tpl_req else "none — every template applies to anyone who gets it"),
         f"Priority: first listed = highest priority",
         f"Timeout: {dm.get('pending_timeout_hours')}h",
         f"Log channel: <#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "Log channel: not set (falls back to icon log channel)",
@@ -2349,7 +2467,7 @@ def _dm_summary_lines(guild, state) -> list:
     roles = [f"<@&{r}>" for r in dm.get("eligible_roles") or []]
     required = [f"<@&{r}>" for r in dm.get("required_roles") or []]
     templates = dm.get("templates") or {}
-    default_tpl = templates.get("default") or _default_dm_template(state, _partner_name(state))
+    default_tpl = template_text(templates.get("default")) or _default_dm_template(state, _partner_name(state))
     log = f"<#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "not set"
     return [
         "Roles: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
@@ -2399,7 +2517,7 @@ class DmSetupView(_AuthorizedView):
         dm = dm_state(state)
         guild = interaction.guild
         sample = render_dm_template(
-            (dm.get("templates") or {}).get("default") or _default_dm_template(state, _partner_name(state)),
+            template_text((dm.get("templates") or {}).get("default")) or _default_dm_template(state, _partner_name(state)),
             interaction.user.mention, interaction.user.name, guild.name,
             guild.member_count or 0, _partner_name(state),
             ( _role_names_map(guild).get(int((dm.get("eligible_roles") or [0])[0]), "") if dm.get("eligible_roles") else ""),
@@ -2541,13 +2659,23 @@ class DmMessageStepView(_AuthorizedView):
         state = load_state(self.guild.id)
         dm = dm_state(state)
         templates = dm.get("templates") or {}
-        default_tpl = templates.get("default") or _default_dm_template(state, _partner_name(state))
+        default_tpl = template_text(templates.get("default")) or _default_dm_template(state, _partner_name(state))
         per_role = [k for k in templates if k != "default"]
-        return rnk_status("DM setup — 2) Message", "\n".join([
+        names = _role_names_map(self.guild)
+        req_lines = []
+        for k in ["default"] + per_role:
+            req = get_template_required_roles(dm, k)
+            if req:
+                label = "default" if k == "default" else names.get(int(k), k)
+                req_lines.append(f"{label}: needs all of " + ", ".join(f"<@&{r}>" for r in req))
+        lines = [
             f"Default template: {default_tpl[:200]}",
             f"Per-role templates: {len(per_role)} set",
             f"Footer: {dm.get('custom_footer') or 'default'}",
-        ]), user=user)
+        ]
+        if req_lines:
+            lines.append("Template requirements: " + "; ".join(req_lines))
+        return rnk_status("DM setup — 2) Message", "\n".join(lines), user=user)
 
     async def _back(self, interaction: discord.Interaction):
         view = DmSetupView(self.guild)
@@ -2566,19 +2694,24 @@ class DmMessageStepView(_AuthorizedView):
                 return
             names = _role_names_map(it.guild)
             if role_text.strip().lower() == "default":
-                d["templates"]["default"] = cleaned
+                set_template_text(d, "default", cleaned)
                 st["welcome_dm_message"] = cleaned
             else:
                 match = [rid for rid, n in names.items() if n.lower() == role_text.strip().lower()]
                 if not match:
                     await it.response.send_message(embed=rnk_error("Role not found", f"No role called '{role_text}'. Use 'default' or an exact role name.", user=it.user), ephemeral=True)
                     return
-                d["templates"][str(match[0])] = cleaned
+                set_template_text(d, str(match[0]), cleaned)
             save_state(it.guild_id, st)
             warn = " (@everyone/@here became plain text.)" if had_ping else ""
             await it.response.send_message(embed=rnk_success("Template saved", f"Template for **{role_text}** saved.{warn}", user=it.user), ephemeral=True)
 
         await interaction.response.send_modal(_TemplateModal(submit))
+
+    @discord.ui.button(label="Template required roles", style=discord.ButtonStyle.secondary)
+    async def template_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = DmTemplateRequiredView(interaction.guild or self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="Footer", style=discord.ButtonStyle.secondary)
     async def footer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2592,6 +2725,78 @@ class DmMessageStepView(_AuthorizedView):
         await interaction.response.send_modal(_TextModal(
             "DM footer", "Custom footer for role-gated DMs (empty = default)",
             placeholder="e.g. rnk • {server}", paragraph=True, on_submit=submit))
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._back(interaction)
+
+
+class DmTemplateRequiredView(_AuthorizedView):
+    """Template required roles, reached from step 2) Message: pick
+    which template, then pick the roles a member must ALL have for
+    that template to apply (up to 5). Empty = that template applies
+    to anyone who gets it, as before."""
+    def __init__(self, guild, template_key="default"):
+        super().__init__(timeout=300)
+        self.guild = guild
+        self.template_key = str(template_key)
+        state = load_state(guild.id)
+        dm = dm_state(state)
+        names = _role_names_map(guild)
+        eligible = [int(r) for r in (dm.get("eligible_roles") or [])]
+        options = [discord.SelectOption(label="Default template", value="default",
+                                        description="The template used when no role template applies")]
+        for rid in eligible:
+            options.append(discord.SelectOption(
+                label=names.get(rid, f"Role {rid}")[:100], value=str(rid),
+                description="Template for this role"))
+        tpl_select = discord.ui.Select(placeholder="Which template?", options=options,
+                                       min_values=1, max_values=1)
+        tpl_select.callback = self._on_pick_template
+        self.add_item(tpl_select)
+        current = get_template_required_roles(dm, self.template_key)
+        get_role = getattr(guild, "get_role", None)
+        defaults = [get_role(int(r)) for r in current] if get_role else []
+        defaults = [r for r in defaults if r is not None]
+        req_select = discord.ui.RoleSelect(
+            placeholder="Required roles for this template — member needs ALL of them (up to 5)",
+            min_values=0, max_values=5, default_values=defaults or None)
+        req_select.callback = self._on_pick_required
+        self.add_item(req_select)
+
+    def _step_embed(self, user):
+        state = load_state(self.guild.id)
+        dm = dm_state(state)
+        names = _role_names_map(self.guild)
+        label = "default" if self.template_key == "default" else names.get(int(self.template_key), self.template_key)
+        text = template_text((dm.get("templates") or {}).get(self.template_key))
+        required = get_template_required_roles(dm, self.template_key)
+        return rnk_status("DM setup — template required roles", "\n".join([
+            f"Template: {label}",
+            f"Text: {(text or '(no text set yet — the default message is used)')[:200]}",
+            "Needs all of: " + (", ".join(f"<@&{r}>" for r in required) if required else "none — applies to anyone who gets it"),
+            "Pick roles above to change it (empty pick clears it).",
+        ]), user=user)
+
+    async def _on_pick_template(self, interaction: discord.Interaction):
+        values = (interaction.data or {}).get("values") or []
+        view = DmTemplateRequiredView(interaction.guild or self.guild,
+                                      template_key=values[0] if values else "default")
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
+
+    async def _on_pick_required(self, interaction: discord.Interaction):
+        state = load_state(interaction.guild_id)
+        dm = dm_state(state)
+        values = (interaction.data or {}).get("values") or []
+        set_template_required_roles(dm, self.template_key, [int(v) for v in values])
+        save_state(interaction.guild_id, state)
+        view = DmTemplateRequiredView(interaction.guild or self.guild,
+                                      template_key=self.template_key)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
+
+    async def _back(self, interaction: discord.Interaction):
+        view = DmMessageStepView(self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2903,6 +3108,277 @@ async def dmrequired_list_prefix(ctx: commands.Context):
     await ctx.send(embed=rnk_status("DM-required roles (all needed)", "\n".join(lines) or "None set — any eligible role triggers the DM.", user=ctx.author))
 
 
+# -------------------------------------------- slash: dmtemplaterequired ---
+
+def _template_key_label(guild, key) -> str:
+    """Display name for a template key: 'default' or the role name."""
+    if str(key) == "default":
+        return "default"
+    names = _role_names_map(guild)
+    return names.get(int(key), f"role {key}")
+
+
+def _resolve_template_target(guild, target):
+    """Resolve a prefix-arg template target to a template key
+    (str(role_id) or 'default'). Accepts 'default', a role mention
+    (<@&id>), or an exact role name. Returns None if it can't be
+    resolved."""
+    if target is None:
+        return "default"
+    text = str(target).strip()
+    if not text:
+        return "default"
+    if text.lower() == "default":
+        return "default"
+    m = re.match(r"<@&(\d+)>$", text)
+    if m:
+        return str(int(m.group(1)))
+    names = _role_names_map(guild)
+    for rid, name in names.items():
+        if name.lower() == text.lower():
+            return str(int(rid))
+    return None
+
+
+dmtemplaterequired_group = app_commands.Group(
+    name="dmtemplaterequired",
+    description="Roles a member must ALL have for one DM template to apply")
+
+
+@dmtemplaterequired_group.command(
+    name="add", description="Require roles for one DM template (member needs ALL of them for that template)")
+@app_commands.describe(
+    role="Role whose template this is — leave empty for the default template",
+    required_role="First role the member must have for this template to apply",
+    required_role_2="Second role the member must have (optional)")
+@_slash_dm_admin()
+async def dmtemplaterequired_add_slash(interaction: discord.Interaction,
+                                       role: discord.Role = None,
+                                       required_role: discord.Role = None,
+                                       required_role_2: discord.Role = None):
+    if required_role is None:
+        await interaction.response.send_message(embed=rnk_error(
+            "Missing role",
+            "Pick at least one required role for this template.",
+            user=interaction.user), ephemeral=True)
+        return
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    key = "default" if role is None else str(role.id)
+    current = get_template_required_roles(dm, key)
+    new = [int(required_role.id)] + ([int(required_role_2.id)] if required_role_2 else [])
+    added = [r for r in new if r not in current]
+    if len(current) + len(added) > DM_MAX_TEMPLATE_REQUIRED_ROLES:
+        await interaction.response.send_message(embed=rnk_error(
+            "Role limit reached",
+            f"Max {DM_MAX_TEMPLATE_REQUIRED_ROLES} required roles per template.",
+            user=interaction.user), ephemeral=True)
+        return
+    set_template_required_roles(dm, key, current + added)
+    save_state(interaction.guild_id, state)
+    label = _template_key_label(interaction.guild, key)
+    req = ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key))
+    await interaction.response.send_message(embed=rnk_success(
+        "Template requirement added",
+        f"The **{label}** template now only applies to members who have ALL of: {req}. "
+        f"Members missing any of them fall through to the next template, then the default.",
+        user=interaction.user), ephemeral=True)
+
+
+@dmtemplaterequired_group.command(
+    name="remove", description="Stop requiring a role for one DM template")
+@app_commands.describe(
+    role="Role whose template this is — leave empty for the default template",
+    required_role="Role to stop requiring for this template")
+@_slash_dm_admin()
+async def dmtemplaterequired_remove_slash(interaction: discord.Interaction,
+                                          role: discord.Role = None,
+                                          required_role: discord.Role = None):
+    if required_role is None:
+        await interaction.response.send_message(embed=rnk_error(
+            "Missing role",
+            "Pick the role to stop requiring for this template.",
+            user=interaction.user), ephemeral=True)
+        return
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    key = "default" if role is None else str(role.id)
+    current = get_template_required_roles(dm, key)
+    if int(required_role.id) not in current:
+        await interaction.response.send_message(embed=rnk_info(
+            "Not required",
+            f"{required_role.mention} isn't required for the **{_template_key_label(interaction.guild, key)}** template.",
+            user=interaction.user), ephemeral=True)
+        return
+    set_template_required_roles(dm, key, [r for r in current if r != int(required_role.id)])
+    save_state(interaction.guild_id, state)
+    await interaction.response.send_message(embed=rnk_success(
+        "Template requirement removed",
+        f"{required_role.mention} is no longer required for the **{_template_key_label(interaction.guild, key)}** template.",
+        user=interaction.user), ephemeral=True)
+
+
+@dmtemplaterequired_group.command(
+    name="list", description="List the roles required for one DM template")
+@app_commands.describe(role="Role whose template to check — leave empty for the default template")
+@_slash_dm_admin()
+async def dmtemplaterequired_list_slash(interaction: discord.Interaction, role: discord.Role = None):
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    key = "default" if role is None else str(role.id)
+    required = get_template_required_roles(dm, key)
+    label = _template_key_label(interaction.guild, key)
+    if not required:
+        await interaction.response.send_message(embed=rnk_info(
+            "No template requirements",
+            f"The **{label}** template has no required roles — it applies to anyone who gets it.",
+            user=interaction.user), ephemeral=True)
+        return
+    lines = [f"{i+1}. <@&{r}>" for i, r in enumerate(required)]
+    await interaction.response.send_message(embed=rnk_status(
+        f"Template requirements — {label}",
+        "\n".join(lines) + "\nA member needs ALL of these for this template to apply.",
+        user=interaction.user), ephemeral=True)
+
+
+@dmtemplaterequired_group.command(
+    name="clear", description="Clear all required roles for one DM template")
+@app_commands.describe(role="Role whose template to clear — leave empty for the default template")
+@_slash_dm_admin()
+async def dmtemplaterequired_clear_slash(interaction: discord.Interaction, role: discord.Role = None):
+    state = load_state(interaction.guild_id)
+    dm = dm_state(state)
+    key = "default" if role is None else str(role.id)
+    set_template_required_roles(dm, key, [])
+    save_state(interaction.guild_id, state)
+    await interaction.response.send_message(embed=rnk_success(
+        "Template requirements cleared",
+        f"The **{_template_key_label(interaction.guild, key)}** template has no required roles now.",
+        user=interaction.user), ephemeral=True)
+
+
+tree.add_command(dmtemplaterequired_group)
+
+
+@client.group(name="dmtemplaterequired", invoke_without_command=True)
+@_prefix_dm_admin()
+async def dmtemplaterequired_prefix(ctx: commands.Context):
+    await ctx.send(embed=rnk_info(
+        "dmtemplaterequired",
+        "Usage: `,dmtemplaterequired add <@role|default> @req1 [@req2]` / "
+        "`remove <@role|default> @req` / `list [@role|default]` / `clear [@role|default]`",
+        user=ctx.author))
+
+
+@dmtemplaterequired_prefix.command(name="add")
+@_prefix_dm_admin()
+async def dmtemplaterequired_add_prefix(ctx: commands.Context, target: str = "default",
+                                        *required: discord.Role):
+    key = _resolve_template_target(ctx.guild, target)
+    if key is None:
+        await ctx.send(embed=rnk_error(
+            "Template not found",
+            f"No role called '{target}'. Use 'default' or an @role mention.",
+            user=ctx.author))
+        return
+    if not required:
+        await ctx.send(embed=rnk_error(
+            "Missing role",
+            "Usage: `,dmtemplaterequired add <@role|default> @req1 [@req2]`",
+            user=ctx.author))
+        return
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    current = get_template_required_roles(dm, key)
+    added = [int(r.id) for r in required if int(r.id) not in current]
+    if len(current) + len(added) > DM_MAX_TEMPLATE_REQUIRED_ROLES:
+        await ctx.send(embed=rnk_error(
+            "Role limit reached",
+            f"Max {DM_MAX_TEMPLATE_REQUIRED_ROLES} required roles per template.",
+            user=ctx.author))
+        return
+    set_template_required_roles(dm, key, current + added)
+    save_state(ctx.guild.id, state)
+    req = ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key))
+    await ctx.send(embed=rnk_success(
+        "Template requirement added",
+        f"The **{_template_key_label(ctx.guild, key)}** template now only applies to members who have ALL of: {req}.",
+        user=ctx.author))
+
+
+@dmtemplaterequired_prefix.command(name="remove")
+@_prefix_dm_admin()
+async def dmtemplaterequired_remove_prefix(ctx: commands.Context, target: str = "default",
+                                           required: discord.Role = None):
+    key = _resolve_template_target(ctx.guild, target)
+    if key is None:
+        await ctx.send(embed=rnk_error(
+            "Template not found",
+            f"No role called '{target}'. Use 'default' or an @role mention.",
+            user=ctx.author))
+        return
+    if required is None:
+        await ctx.send(embed=rnk_error(
+            "Missing role",
+            "Usage: `,dmtemplaterequired remove <@role|default> @req`",
+            user=ctx.author))
+        return
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    current = get_template_required_roles(dm, key)
+    set_template_required_roles(dm, key, [r for r in current if r != int(required.id)])
+    save_state(ctx.guild.id, state)
+    await ctx.send(embed=rnk_success(
+        "Template requirement removed",
+        f"{required.mention} is no longer required for the **{_template_key_label(ctx.guild, key)}** template.",
+        user=ctx.author))
+
+
+@dmtemplaterequired_prefix.command(name="list")
+@_prefix_dm_admin()
+async def dmtemplaterequired_list_prefix(ctx: commands.Context, target: str = "default"):
+    key = _resolve_template_target(ctx.guild, target)
+    if key is None:
+        await ctx.send(embed=rnk_error(
+            "Template not found",
+            f"No role called '{target}'. Use 'default' or an @role mention.",
+            user=ctx.author))
+        return
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    required = get_template_required_roles(dm, key)
+    label = _template_key_label(ctx.guild, key)
+    if not required:
+        await ctx.send(embed=rnk_info(
+            "No template requirements",
+            f"The **{label}** template has no required roles.",
+            user=ctx.author))
+        return
+    lines = [f"{i+1}. <@&{r}>" for i, r in enumerate(required)]
+    await ctx.send(embed=rnk_status(
+        f"Template requirements — {label}", "\n".join(lines), user=ctx.author))
+
+
+@dmtemplaterequired_prefix.command(name="clear")
+@_prefix_dm_admin()
+async def dmtemplaterequired_clear_prefix(ctx: commands.Context, target: str = "default"):
+    key = _resolve_template_target(ctx.guild, target)
+    if key is None:
+        await ctx.send(embed=rnk_error(
+            "Template not found",
+            f"No role called '{target}'. Use 'default' or an @role mention.",
+            user=ctx.author))
+        return
+    state = load_state(ctx.guild.id)
+    dm = dm_state(state)
+    set_template_required_roles(dm, key, [])
+    save_state(ctx.guild.id, state)
+    await ctx.send(embed=rnk_success(
+        "Template requirements cleared",
+        f"The **{_template_key_label(ctx.guild, key)}** template has no required roles now.",
+        user=ctx.author))
+
+
 # ----------------------------------------------------- slash: dmtemplate ---
 
 @tree.command(name="dmtemplate", description="Set a DM template for a role, or the default")
@@ -2919,11 +3395,11 @@ async def dmtemplate_slash(interaction: discord.Interaction, message: str, role:
     state = load_state(interaction.guild_id)
     dm = dm_state(state)
     if role is None:
-        dm["templates"]["default"] = cleaned
+        set_template_text(dm, "default", cleaned)
         state["welcome_dm_message"] = cleaned
         label = "default"
     else:
-        dm["templates"][str(role.id)] = cleaned
+        set_template_text(dm, str(role.id), cleaned)
         label = role.name
     save_state(interaction.guild_id, state)
     warn = " (@everyone/@here became plain text.)" if had_ping else ""
@@ -2945,11 +3421,11 @@ async def dmtemplate_prefix(ctx: commands.Context, role: discord.Role = None, *,
     state = load_state(ctx.guild.id)
     dm = dm_state(state)
     if role is None:
-        dm["templates"]["default"] = cleaned
+        set_template_text(dm, "default", cleaned)
         state["welcome_dm_message"] = cleaned
         label = "default"
     else:
-        dm["templates"][str(role.id)] = cleaned
+        set_template_text(dm, str(role.id), cleaned)
         label = role.name
     save_state(ctx.guild.id, state)
     await ctx.send(embed=rnk_success("Template saved", f"Template for **{label}** saved.", user=ctx.author))
@@ -3010,7 +3486,7 @@ async def dmtest_slash(interaction: discord.Interaction, user: discord.Member):
     if rid is None:
         await interaction.followup.send(embed=rnk_error("No eligible role", f"{user.mention} has no DM-eligible role, so there's no template to test. Give them a role first, or test the default template with /welcome dm test.", user=interaction.user), ephemeral=True)
         return
-    template = tpl if tpl is not None else _default_dm_template(state, _partner_name(state))
+    template = tpl if tpl is not None else _default_dm_template_for(state, _partner_name(state), [int(r.id) for r in getattr(user, "roles", [])])
     text, _ = _render_gated_dm(guild, state, user, template, rname, _partner_name(state))
     dm = dm_state(state)
     embed = build_welcome_dm_embed(guild.name, text, _partner_name(state),
@@ -3035,7 +3511,7 @@ async def dmtest_prefix(ctx: commands.Context, user: discord.Member):
     if rid is None:
         await ctx.send(embed=rnk_error("No eligible role", f"{user.mention} has no DM-eligible role.", user=ctx.author))
         return
-    template = tpl if tpl is not None else _default_dm_template(state, _partner_name(state))
+    template = tpl if tpl is not None else _default_dm_template_for(state, _partner_name(state), [int(r.id) for r in getattr(user, "roles", [])])
     text, _ = _render_gated_dm(guild, state, user, template, rname, _partner_name(state))
     dm = dm_state(state)
     embed = build_welcome_dm_embed(guild.name, text, _partner_name(state),
@@ -3969,7 +4445,8 @@ async def help_prefix(ctx: commands.Context):
                 ("Network", "`/network link <invite link or server ID>` links two servers\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
-                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name", False),
+                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
+                 "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
                 ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"

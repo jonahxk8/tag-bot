@@ -137,6 +137,8 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 
 **Required roles — example:** set required roles to `@Verified` and `@Day Ones`. A member who only has `@Verified` stays pending — no DM. Once they also get `@Day Ones`, the DM sends. If they have both required roles but no eligible role, the required roles themselves trigger the DM (with the default template). If they also have an eligible role, that role's template wins by priority. You can also manage required roles without the setup flow: `/dmrequired add @Verified` and `/dmrequired add @Day Ones` (or `,dmrequired add @Verified`).
 
+**Per-template required roles — example:** the `@female` template can require `@female` + `@18+`, so it only applies to members who have BOTH. Set it with `/dmtemplaterequired add @female @18+` (slash: pick the template role first, then the required roles — `/dmtemplaterequired add` takes the template role and up to two required roles at once; leave the template role empty for the default template, or use `,dmtemplaterequired add @female @18+`). Or in `/dmsetup` → step 2) Message → **"Template required roles"**: pick the template, then tick its required roles (up to 5). How it picks: a template is only eligible if the member has ALL of its required roles. If the highest-priority template's required roles aren't met, it falls through to the next template by priority, then to the default template — and the default template itself only applies if its own required roles (if any) are met, otherwise the built-in welcome message is used. The global required-roles gate (`/dmrequired`) still runs first and is unchanged — per-template requirements are an extra filter on which message they get, not a replacement for the gate. A DM is never sent with a template whose required roles the member lacks. Check with `/dmtemplaterequired list @female` (or `,dmtemplaterequired list @female`), remove one with `/dmtemplaterequired remove`, clear them all with `/dmtemplaterequired clear`.
+
 **How it works:** join → pending queue (bots skipped) → eligible role appears → DM sent (at least 1 second apart, 429s respected). If required roles are set, the DM waits until the member has **ALL** of them — a member with only some stays pending until they get the rest or the timeout expires. **Sent once, ever:** a member who already got a DM never gets a second one, even if they leave/rejoin or gain another role. If the bot restarts mid-queue, it resumes on startup: expired entries are dropped, members who already have an eligible role get queued again. If an eligible role is deleted, it's removed from config and the admin is told in the log channel. If the bot loses permissions or config is invalid, sending pauses and a warning goes to the log channel instead of failing silently. DMs closed/blocked (403) are logged as "DMs closed" and never retried. Members who left before sending are never DM'd (checked first). `@everyone`/`@here` in a template become plain text, with a warning to the admin. Templates never auto-add links.
 
 **Placeholders:** `{user}` `{name}` `{server}` `{members}` `{memberCount}` `{role}` `{joinedAt}` `{partner}` — plus the old `{name}`/`{members}`/`{partner}` still work.
@@ -151,6 +153,7 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 | `/dmroles add @role` / `remove` / `list` | Quick role edits (slash subcommands, or `,dmroles add @role`) |
 | `/dmrequired add @role` / `remove` / `list` | Required roles — member must have ALL of them before the DM sends (max 5, or `,dmrequired add @role`) |
 | `/dmtemplate [@role] <message>` | Set a template directly (no role = default) |
+| `/dmtemplaterequired add @role @req1 [@req2]` / `remove` / `list` / `clear` | Required roles for ONE template — member needs ALL of them for that template to apply (max 5; leave the role out for the default template) |
 | `/dmpriority [Role A, Role B]` | Show/set priority order |
 | `/dmtest @user` | Send a test DM using the template they'd get; reports delivered/failed |
 | `/dmstats` | Sent / failed / pending / expired, last 7 days |
@@ -244,6 +247,7 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/dmroles add` / `remove` / `list` | Eligible roles | Bot owner + server owner |
 | `/dmrequired add` / `remove` / `list` | Required roles (member needs ALL of them) | Bot owner + server owner |
 | `/dmtemplate [@role] <message>` | Set a template | Bot owner + server owner |
+| `/dmtemplaterequired add` / `remove` / `list` / `clear` | Required roles for one template (member needs ALL of them for that template) | Bot owner + server owner |
 | `/dmpriority [order]` | Priority order | Bot owner + server owner |
 | `/dmtest @user` | Test DM | Bot owner + server owner |
 | `/dmstats` | Last-7-days counts | Bot owner + server owner |

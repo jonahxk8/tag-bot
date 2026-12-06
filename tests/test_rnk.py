@@ -667,6 +667,115 @@ def test_select_dm_template_highest_priority_wins():
     assert (tpl, rid, name) == (None, None, "")
 
 
+# ==================================== per-template required roles ======
+
+def test_template_helpers_old_string_format():
+    # Old plain-string templates: text readable, no required roles.
+    assert bot.template_text("hello") == "hello"
+    assert bot.template_required_roles("hello") == []
+    assert bot.template_required_roles_met("hello", [10]) is True
+    assert bot.template_text(None) is None
+    assert bot.template_required_roles(None) == []
+    # Dict form without a required_roles key behaves the same.
+    assert bot.template_text({"text": "hi"}) == "hi"
+    assert bot.template_required_roles({"text": "hi"}) == []
+
+
+def test_set_template_text_preserves_required_roles():
+    dm = _dm()
+    bot.set_template_required_roles(dm, "20", [20, 40])
+    bot.set_template_text(dm, "20", "tpl female")
+    assert dm["templates"]["20"] == {"text": "tpl female", "required_roles": [20, 40]}
+    assert bot.template_text(dm["templates"]["20"]) == "tpl female"
+    # No required roles attached: stays a plain string (old format).
+    bot.set_template_text(dm, "30", "tpl VIP")
+    assert dm["templates"]["30"] == "tpl VIP"
+
+
+def test_set_template_required_roles_caps_at_five_and_clears():
+    dm = _dm()
+    stored = bot.set_template_required_roles(dm, "20", [1, 2, 3, 4, 5, 6, 7])
+    assert stored == [1, 2, 3, 4, 5]
+    assert bot.get_template_required_roles(dm, "20") == [1, 2, 3, 4, 5]
+    # Entry with no text yet still stores the gate (text None).
+    assert bot.template_text(dm["templates"]["20"]) is None
+    bot.set_template_required_roles(dm, "20", [])
+    assert "20" not in dm["templates"]  # nothing left to store
+
+
+def test_select_template_required_roles_both_met():
+    dm = _dm(eligible_roles=[20, 30],
+             templates={"20": {"text": "tpl female", "required_roles": [20, 40]},
+                        "30": "tpl VIP"})
+    tpl, rid, name = bot.select_dm_template(dm, [20, 30, 40], {20: "female", 30: "VIP"})
+    assert (tpl, rid, name) == ("tpl female", 20, "female")
+
+
+def test_select_template_required_roles_one_of_two_falls_through():
+    dm = _dm(eligible_roles=[20, 30],
+             templates={"20": {"text": "tpl female", "required_roles": [20, 40]},
+                        "30": "tpl VIP"})
+    # Member has @female but not @18+ (40): female template skipped, VIP wins.
+    tpl, rid, name = bot.select_dm_template(dm, [20, 30], {20: "female", 30: "VIP"})
+    assert (tpl, rid, name) == ("tpl VIP", 30, "VIP")
+    # Member has only @female: no other template applies — default fallback.
+    tpl, rid, name = bot.select_dm_template(dm, [20], {20: "female", 30: "VIP"})
+    assert tpl is None and rid == 20 and name == "female"
+
+
+def test_select_template_required_roles_first_role_no_template_still_default():
+    # Highest-priority role with no template at all still means default
+    # (old behaviour) — the fall-through only applies to templates that
+    # exist but whose required roles aren't met.
+    dm = _dm(eligible_roles=[20, 30],
+             templates={"30": {"text": "tpl VIP", "required_roles": [99]}})
+    tpl, rid, name = bot.select_dm_template(dm, [20, 30], {20: "female", 30: "VIP"})
+    assert tpl is None and rid == 20 and name == "female"
+
+
+def test_default_template_required_roles():
+    state = _state_with_dm(
+        templates={"default": {"text": "custom default", "required_roles": [10, 20]}})
+    # Member has both: custom default applies.
+    assert bot._default_dm_template_for(state, None, [10, 20]) == "custom default"
+    # Member has only one: falls through to the built-in welcome message.
+    assert bot._default_dm_template_for(state, None, [10]) == \
+        "Welcome to {server}, {user} — you're member #{members}."
+    # No member context (config/preview): custom default shown as-is.
+    assert bot._default_dm_template_for(state, None) == "custom default"
+
+
+def test_choose_dm_template_required_roles_fallthrough():
+    guild = _FakeGuild([_FakeRole(20, "female"), _FakeRole(30, "VIP"), _FakeRole(40, "18+")])
+    state = _state_with_dm(
+        eligible_roles=[20, 30],
+        templates={"20": {"text": "tpl female", "required_roles": [20, 40]},
+                   "30": "tpl VIP"})
+    # Only @female, missing @18+: female template skipped, VIP template wins.
+    member = _FakeMember([_FakeRole(20, "female"), _FakeRole(30, "VIP")])
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member)
+    assert (tpl, rid, name) == ("tpl VIP", 30, "VIP")
+    # Both @female + @18+: female template (highest priority) applies.
+    member2 = _FakeMember([_FakeRole(20, "female"), _FakeRole(30, "VIP"), _FakeRole(40, "18+")])
+    tpl, rid, name = bot._choose_dm_for_member(guild, state, member2)
+    assert (tpl, rid, name) == ("tpl female", 20, "female")
+
+
+def test_old_plain_string_templates_still_work(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    (tmp_path / "123.json").write_text(json.dumps({
+        "icons": [], "running": False,
+        "dm": {"eligible_roles": [20], "required_roles": [],
+               "templates": {"20": "old tpl", "default": "old default"}}}))
+    loaded = bot.load_state(123)
+    dm = bot.dm_state(loaded)
+    assert bot.template_text(dm["templates"]["20"]) == "old tpl"
+    assert bot.template_required_roles(dm["templates"]["20"]) == []
+    tpl, rid, name = bot.select_dm_template(dm, [20], {20: "female"})
+    assert (tpl, rid, name) == ("old tpl", 20, "female")
+
+
 # ============================================ required roles (AND gate) ===
 
 class _FakeRole:
@@ -1259,7 +1368,8 @@ def test_dm_message_step_view_buttons():
     guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10, roles=[])
     view = bot.DmMessageStepView(guild)
     labels = _view_labels(view)
-    assert labels == [("Button", "Template"), ("Button", "Footer"), ("Button", "← Back")], labels
+    assert labels == [("Button", "Template"), ("Button", "Template required roles"),
+                      ("Button", "Footer"), ("Button", "← Back")], labels
 
 
 def test_dm_settings_step_view_controls():
