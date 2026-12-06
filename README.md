@@ -30,7 +30,7 @@ rnk-discord-bot/
   Procfile          # worker: python bot.py
   railway.json      # startCommand: python bot.py
   .env.example      # DISCORD_TOKEN, optional RNK_DATA_DIR
-  tests/test_rnk.py # 148 offline tests, no token/network needed
+  tests/test_rnk.py # 181 offline tests, no token/network needed
   data/             # created at runtime: per-guild JSON + saved icons
 ```
 
@@ -115,7 +115,7 @@ Link two servers so they act as one network: post an announcement in both at onc
 
 ### Setup order
 
-1. **Invite 🪄 to both servers** with the URL from step 1 above.
+1. **Invite 🪄 to this server** with the URL from step 1 above. You don't have to invite it to the partner server first — see "Linking a server 🪄 isn't in yet" below.
 2. **Make an invite link to the other server** (in /room: tap the server name → **Invite** — or just copy any `discord.gg/...` invite link for it). A server ID works too as a fallback (Developer Mode ON: Discord Settings → Advanced → Developer Mode. Then Server Settings → tap the server name → **Copy Server ID**).
 3. **In Fugazi**, run `/network link https://discord.gg/room` (paste the invite link — `discord.gg/room`, `discord.com/invite/room`, or just the code `room` all work). That's it — the link works both ways.
 4. **In each server**, run `/network channel #announcements` to pick where network posts land. If you skip this, partner posts go to that server's system channel, or the first channel the bot can send in.
@@ -130,13 +130,21 @@ Link two servers so they act as one network: post an announcement in both at onc
 
 | Command | What it does | Who can use it |
 |---|---|---|
-| `/network link <invite link or server ID>` | Link this server to a partner server — paste an invite link (e.g. `https://discord.gg/room`) or a server ID (bot must be in both) | Bot owner + server owner |
+| `/network link <invite link or server ID>` | Link this server to a partner server — paste an invite link (e.g. `https://discord.gg/room`) or a server ID (🪄 does NOT have to be in the other server yet) | Bot owner + server owner |
 | `/network unlink` | Remove the link | Bot owner + server owner |
 | `/network status` | Title = network name; partner, announce channel | Bot owner + server owner |
 | `/network name <name>` | Custom network name — or `clear` to reset | Bot owner + server owner |
 | `/network channel [#channel]` | Set/clear the announce channel | Bot owner + server owner |
 | `/network announce <message> [#channel]` | Post in this server + the partner server | Bot owner + server owner |
 | `/network sharedroles on\|off` | Share the DM-eligible role list across linked servers, matched by role NAME (default off; templates stay per-server) | Bot owner + server owner |
+
+### Linking a server 🪄 isn't in yet
+
+You can link a server before 🪄 has joined it — just `/network link` with an invite link to it. The link saves right away, and the partner's name (taken from the invite) is stored with it.
+
+- **Works before 🪄 joins:** `/network status` shows the partner as linked but "not in that server yet"; welcome DMs (legacy and role-gated) already mention the partner by name, and the network name shows as e.g. `Fugazi × /room`. Shared roles just skip a partner 🪄 can't see, without crashing.
+- **Doesn't work yet:** `/network announce` posts in *this* server and plainly reports that it couldn't post in the partner because 🪄 isn't there yet — it never crashes. (If you link by bare server ID instead of an invite, 🪄 doesn't know the partner's name until it joins, so status/DMs show the server ID until then.)
+- **When 🪄 later joins the partner server**, the link just starts working fully — announces post in both servers, no re-link needed. Invalid/expired invites and linking a server to itself are still rejected, and only the bot owner + server owner can link.
 
 ## Join DMs (legacy)
 
@@ -245,7 +253,7 @@ One file per guild — everything is scoped per guild, never leaks across server
   "current_index": 0, "running": true, "interval_minutes": 30, "mode": "order",
   "next_change": "2026-12-05T12:00:00+00:00", "log_channel_id": 123,
   "log_webhooks": {"123": {"id": 111, "token": "..."}}, "log_webhook_warned": {},
-  "partner_id": 456, "network_name": "Fugazi × /room", "announce_channel_id": 789,
+  "partner_id": 456, "partner_name": "/room", "network_name": "Fugazi × /room", "announce_channel_id": 789,
   "welcome_dm_enabled": false, "welcome_dm_message": "Welcome to {server}, {user}...",
   "dm": {
     "paused": false,
@@ -333,4 +341,4 @@ pip install -r requirements.txt pytest
 python -m pytest tests/ -v
 ```
 
-No token or network needed — 162 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation), owner-only access, two-person approval, per-template required roles, and log webhooks (auto-creation on first log, reuse over plain channel messages, recreation after deletion, fallback + warn-once when creation fails, no webhook token ever printed, denial rate-limiting, DM-sent logging).
+No token or network needed — 181 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback, linking a server 🪄 isn't in yet: stored partner name, announce posts locally and reports the partner miss, full activation when 🪄 joins later), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation), owner-only access, two-person approval, per-template required roles, and log webhooks (auto-creation on first log, reuse over plain channel messages, recreation after deletion, fallback + warn-once when creation fails, no webhook token ever printed, denial rate-limiting, DM-sent logging).

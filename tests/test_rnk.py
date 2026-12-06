@@ -457,6 +457,113 @@ def test_resolve_network_target_invite_failures_are_clean_errors():
             "https://discord.gg/nope", 111, fetch_invite=http_error))
 
 
+def test_resolve_network_target_info_invite_returns_name():
+    import asyncio
+    import types
+
+    async def fake_fetch(code):
+        return types.SimpleNamespace(guild=types.SimpleNamespace(id=999, name="/room"))
+
+    assert asyncio.run(bot.resolve_network_target_info(
+        "https://discord.gg/room", 111, fetch_invite=fake_fetch)) == (999, "/room")
+
+
+def test_resolve_network_target_info_plain_id_has_no_name():
+    import asyncio
+    assert asyncio.run(bot.resolve_network_target_info(
+        "123456789", 111, fetch_invite=_failing_fetch)) == (123456789, None)
+
+
+def test_partner_name_falls_back_to_stored_name_when_bot_not_in_server():
+    # The bot isn't in guild 999 (not logged in), so the live guild is
+    # None — the name stored at link time (from the invite) is used.
+    state = bot.default_state()
+    state["partner_id"] = 999
+    state["partner_name"] = "/room"
+    assert bot._partner_name(state) == "/room"
+    assert bot.network_display_name(None, "Fugazi", bot._partner_name(state)) == "Fugazi × /room"
+    assert bot._partner_display(state) == "/room"
+
+
+def test_partner_display_falls_back_to_id_when_name_unknown():
+    state = bot.default_state()
+    state["partner_id"] = 999
+    assert bot._partner_name(state) is None
+    assert bot._partner_display(state) == "server `999`"
+
+
+def _fake_announce_channel():
+    import types
+
+    sent = []
+
+    async def send(embed=None, **kwargs):
+        sent.append(embed)
+        return types.SimpleNamespace(id=1)
+
+    ch = types.SimpleNamespace(id=10, mention="#announcements", send=send, sent=sent)
+    ch.permissions_for = lambda member: types.SimpleNamespace(send_messages=True)
+    return ch
+
+
+def test_post_announce_partner_not_in_server_posts_locally():
+    import asyncio
+    import types
+    guild = types.SimpleNamespace(id=111, name="Fugazi")
+    here = _fake_announce_channel()
+    state = bot.default_state()
+    state["partner_id"] = 999
+    state["partner_name"] = "/room"
+    where, error = asyncio.run(bot._post_announce(guild, state, "hello", here))
+    assert len(here.sent) == 1  # posted here
+    assert where == ["here in #announcements"]
+    assert error is not None and "/room" in error and "not in" in error
+
+
+def test_post_announce_no_partner_linked():
+    import asyncio
+    import types
+    guild = types.SimpleNamespace(id=111, name="Fugazi")
+    here = _fake_announce_channel()
+    state = bot.default_state()
+    where, error = asyncio.run(bot._post_announce(guild, state, "hello", here))
+    assert len(here.sent) == 1
+    assert error == "no partner linked"
+
+
+def test_post_announce_works_after_bot_joins_partner(monkeypatch):
+    import asyncio
+    import types
+    partner_ch = _fake_announce_channel()
+    partner_guild = types.SimpleNamespace(
+        id=999, name="/room", system_channel=None,
+        text_channels=[partner_ch], me=types.SimpleNamespace(),
+        get_channel=lambda channel_id: partner_ch,
+        get_role=lambda rid: None)
+    # Simulate the bot joining the partner server later: get_guild
+    # now returns it, with no re-link needed.
+    monkeypatch.setattr(bot.client, "get_guild",
+                        lambda gid: partner_guild if gid == 999 else None)
+    guild = types.SimpleNamespace(id=111, name="Fugazi")
+    here = _fake_announce_channel()
+    state = bot.default_state()
+    state["partner_id"] = 999
+    state["partner_name"] = "/room"
+    where, error = asyncio.run(bot._post_announce(guild, state, "hello", here))
+    assert error is None
+    assert len(here.sent) == 1
+    assert len(partner_ch.sent) == 1  # posted in the partner too now
+    assert bot._partner_name(state) == "/room"
+
+
+def test_welcome_dm_mentions_partner_bot_is_not_in_yet():
+    state = bot.default_state()
+    state["partner_id"] = 999
+    state["partner_name"] = "/room"
+    msg = bot.default_welcome_message(bot._partner_name(state))
+    assert "{partner}" in msg
+
+
 def test_network_display_name():
     assert bot.network_display_name("My Network", "Fugazi", "/room") == "My Network"
     assert bot.network_display_name(None, "Fugazi", "/room") == "Fugazi × /room"

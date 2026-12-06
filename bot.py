@@ -898,17 +898,19 @@ def classify_network_target(value, this_guild_id):
                          "or the other server's ID.")
 
 
-async def resolve_network_target(value, this_guild_id, fetch_invite=None):
-    """Turn /network link input into a partner guild ID.
+async def resolve_network_target_info(value, this_guild_id, fetch_invite=None):
+    """Turn /network link input into (partner guild ID, partner name).
 
-    A numeric ID is returned as-is (after validation). An invite link
-    is resolved with fetch_invite (defaults to client.fetch_invite)
-    and the invite's guild ID is returned. Every failure raises
-    ValueError with a user-facing message — never a crash, never a
-    raw Discord error."""
+    A numeric ID is returned as-is (after validation) with no name —
+    the bot can't know that server's name without being in it. An
+    invite link is resolved with fetch_invite (defaults to
+    client.fetch_invite) and the invite's guild ID + name are
+    returned, so the partner can be named even before 🪄 joins it.
+    Every failure raises ValueError with a user-facing message —
+    never a crash, never a raw Discord error."""
     kind, data = classify_network_target(value, this_guild_id)
     if kind == "id":
-        return data
+        return data, None
     fetch = fetch_invite or client.fetch_invite
     try:
         invite = await fetch(data)
@@ -930,6 +932,14 @@ async def resolve_network_target(value, this_guild_id, fetch_invite=None):
     if partner_id == this_guild_id:
         raise ValueError("You can't link a server to itself — paste an invite "
                          "to the *other* server.")
+    return partner_id, getattr(guild, "name", None) or None
+
+
+async def resolve_network_target(value, this_guild_id, fetch_invite=None):
+    """Turn /network link input into a partner guild ID (see
+    resolve_network_target_info for the name too)."""
+    partner_id, _name = await resolve_network_target_info(
+        value, this_guild_id, fetch_invite=fetch_invite)
     return partner_id
 
 
@@ -1011,6 +1021,10 @@ def default_state() -> dict:
         "log_webhook_warned": {},
         # Network (two linked servers, e.g. Fugazi + /room)
         "partner_id": None,          # other guild's ID, or None = not linked
+        # Name of the partner server as last seen (from its invite, or
+        # from the guild itself when 🪄 is in it). Lets the partner be
+        # named in DMs / status / announces even before 🪄 joins it.
+        "partner_name": None,
         "network_name": None,        # custom name, or None = auto ("A × B")
         "announce_channel_id": None,  # where network posts go, or None
         # Custom join DMs
@@ -1112,6 +1126,31 @@ async def _prefix_global_check(ctx: commands.Context) -> bool:
 
 
 client.add_check(_prefix_global_check)
+
+
+async def _prefix_reply(ctx: commands.Context, embed, view=None):
+    """Prefix (`,`) replies are private: the reply embed goes to the
+    invoker by DM, and the trigger message is deleted from the channel
+    when the bot can. If the invoker's DMs are closed, fall back to a
+    short channel reply that deletes itself after 10 seconds (never
+    with a view attached). Returns "dm" or "channel"."""
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    try:
+        await ctx.author.send(embed=embed, view=view)
+        return "dm"
+    except discord.DiscordException:
+        pass
+    try:
+        await _prefix_reply(ctx, embed=rnk_warning(
+            "Couldn't DM you",
+            "Your DMs are closed — open them and run the command again.",
+            user=ctx.author), delete_after=10)
+    except discord.DiscordException:
+        pass
+    return "channel"
 icon = app_commands.Group(name="icon", description="Rotate your server icon automatically")
 
 
@@ -1889,8 +1928,24 @@ def _partner_guild(state: dict):
 
 
 def _partner_name(state: dict):
+    """Partner server's name: the live guild name when 🪄 is in it,
+    otherwise the name stored at link time (from the invite). That
+    stored name is what lets welcome DMs and /network status name
+    the partner before 🪄 has joined it."""
     guild = _partner_guild(state)
-    return guild.name if guild else None
+    if guild:
+        return guild.name
+    return state.get("partner_name") or None
+
+
+def _partner_display(state: dict):
+    """Partner name for messages, or a server-ID fallback when the
+    name was never learned (linked by bare server ID)."""
+    name = _partner_name(state)
+    if name:
+        return name
+    partner_id = state.get("partner_id")
+    return f"server `{partner_id}`" if partner_id else "the partner server"
 
 
 def _network_name(state: dict, this_name: str) -> str:
@@ -1963,18 +2018,19 @@ async def _make_partner_invite(partner_guild: discord.Guild):
 @_slash_authorized()
 async def network_link(interaction: discord.Interaction, target: str):
     try:
-        partner_id = await resolve_network_target(target, interaction.guild_id)
+        partner_id, partner_name = await resolve_network_target_info(
+            target, interaction.guild_id)
     except ValueError as e:
         await interaction.response.send_message(embed=rnk_error(
             "Can't link that server", str(e), user=interaction.user), ephemeral=True)
         return
+    # 🪄 does NOT have to be in the partner server to link it — the
+    # link is stored either way. Announces to that server just can't
+    # post until 🪄 joins it; the link, the partner name in welcome
+    # DMs, and /network status all work right away.
     partner_guild = client.get_guild(partner_id)
-    if partner_guild is None:
-        await interaction.response.send_message(embed=rnk_error(
-            "Server not found",
-            "I got the server from that link, but I'm not in it yet — invite 🪄 to it first, then run `/network link` again.",
-            user=interaction.user), ephemeral=True)
-        return
+    if partner_guild is not None:
+        partner_name = partner_guild.name
     state = _state(interaction)
     old_partner_id = state.get("partner_id")
     if old_partner_id and old_partner_id != partner_id:
@@ -1982,25 +2038,42 @@ async def network_link(interaction: discord.Interaction, target: str):
         old_state = load_state(old_partner_id)
         if old_state.get("partner_id") == interaction.guild_id:
             old_state["partner_id"] = None
+            old_state["partner_name"] = None
             save_state(old_partner_id, old_state)
     state["partner_id"] = partner_id
+    state["partner_name"] = partner_name
     save_state(interaction.guild_id, state)
     # Reciprocal link, so joins in either server mention the partner.
+    # Written even when 🪄 isn't in the partner yet, so the link is
+    # already in place and just starts working when 🪄 joins it —
+    # no re-link needed.
     partner_state = load_state(partner_id)
     partner_state["partner_id"] = interaction.guild_id
+    partner_state["partner_name"] = interaction.guild.name
     save_state(partner_id, partner_state)
+    display_name = partner_name or f"server `{partner_id}`"
     await send_log(interaction.guild, state, "Servers linked",
-                   f"Linked to **{partner_guild.name}**.", actor=interaction.user,
+                   f"Linked to **{display_name}**.", actor=interaction.user,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await send_log(partner_guild, partner_state, "Servers linked",
-                   f"Linked to **{interaction.guild.name}**.", actor=interaction.user,
-                   channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
+    if partner_guild is not None:
+        await send_log(partner_guild, partner_state, "Servers linked",
+                       f"Linked to **{interaction.guild.name}**.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
+    fields = [("Servers", f"`{interaction.guild.name}` ↔ `{display_name}`", False)]
+    if partner_guild is None:
+        fields.append(("Not in that server yet",
+                       f"I'm not in **{display_name}** yet — invite 🪄 there and network "
+                       "announces will start posting there too. No need to re-link: "
+                       "the link is already saved. Welcome DMs already mention "
+                       "the partner by name.",
+                       False))
+    else:
+        fields.append(("Next step", "Use `/network channel` in each server to pick where network posts go.", False))
     await interaction.response.send_message(embed=rnk_success(
         "Servers linked",
         f"Network is now **{_network_name(state, interaction.guild.name)}**.",
         user=interaction.user,
-        fields=[("Servers", f"`{interaction.guild.name}` ↔ `{partner_guild.name}`", False),
-                ("Next step", "Use `/network channel` in each server to pick where network posts go.", False)]),
+        fields=fields),
         ephemeral=True)
 
 
@@ -2015,12 +2088,14 @@ async def network_unlink(interaction: discord.Interaction):
             user=interaction.user), ephemeral=True)
         return
     partner_guild = _partner_guild(state)
-    partner_name = partner_guild.name if partner_guild else f"server `{partner_id}`"
+    partner_name = _partner_display(state)
     state["partner_id"] = None
+    state["partner_name"] = None
     save_state(interaction.guild_id, state)
     partner_state = load_state(partner_id)
     if partner_state.get("partner_id") == interaction.guild_id:
         partner_state["partner_id"] = None
+        partner_state["partner_name"] = None
         save_state(partner_id, partner_state)
     await send_log(interaction.guild, state, "Servers unlinked",
                    f"Unlinked from **{partner_name}**.", actor=interaction.user,
@@ -2039,8 +2114,9 @@ async def network_status(interaction: discord.Interaction):
     state = _state(interaction)
     partner_guild = _partner_guild(state)
     if state.get("partner_id") and partner_guild is None:
-        partner_line = (f"Linked to server ID `{state['partner_id']}`, but I can't see it right now "
-                        "(did 🪄 get removed from it?).")
+        partner_line = (f"**{_partner_display(state)}** (ID `{state['partner_id']}`) — linked, "
+                        "but I'm not in that server yet. Invite 🪄 there and announces "
+                        "will start posting there too — no need to re-link.")
     elif partner_guild:
         partner_line = f"**{partner_guild.name}** (ID `{partner_guild.id}`)"
     else:
@@ -2127,7 +2203,13 @@ async def _post_announce(guild, state, message: str, here):
     except discord.DiscordException:
         return where, "couldn't post here"
     if partner_guild is None:
-        return where, "no partner linked"
+        if not state.get("partner_id"):
+            return where, "no partner linked"
+        # Linked, but 🪄 isn't in the partner server (yet) — the
+        # local post already went out, so report the partner miss
+        # instead of crashing. It starts working when 🪄 joins it.
+        return where, (f"I'm not in **{_partner_display(state)}** yet — invite 🪄 "
+                       "there and announce again to post there too")
     partner_state = load_state(partner_guild.id)
     target = _network_target_channel(partner_guild, partner_state)
     if target is None:
@@ -2151,12 +2233,15 @@ async def network_announce(interaction: discord.Interaction, message: str,
     await interaction.response.defer(ephemeral=True)
     state = _state(interaction)
     partner_guild = _partner_guild(state)
-    if not partner_guild:
+    if not state.get("partner_id"):
         await interaction.followup.send(embed=rnk_error(
             "No partner linked",
-            "No partner linked (or I can't see it). Link one first with `/network link` — paste an invite link or a server ID.",
+            "No partner linked. Link one first with `/network link` — paste an invite link or a server ID.",
             user=interaction.user), ephemeral=True)
         return
+    # A linked partner 🪄 isn't in yet is NOT an error here: the
+    # announce still posts in this server, and _post_announce reports
+    # the partner miss plainly instead of crashing.
     here = channel or interaction.channel
     if contains_ping(message) and needs_second_approval(interaction.guild, interaction.user.id):
         # Pinging @everyone/@here in both servers is a dangerous action:
@@ -2691,7 +2776,10 @@ async def on_member_join(member: discord.Member):
     if not state.get("welcome_dm_enabled"):
         return
     partner_guild = _partner_guild(state)
-    partner_name = partner_guild.name if partner_guild else None
+    # Stored partner name (from the invite at link time), so the DM
+    # still mentions the partner even before 🪄 joins it. A fresh
+    # invite to the partner is only made when 🪄 is actually in it.
+    partner_name = _partner_name(state)
     template = state.get("welcome_dm_message") or default_welcome_message(partner_name)
     text = render_welcome_message(template, member.mention, member.name,
                                   guild.name, guild.member_count or 0,
@@ -2863,17 +2951,32 @@ async def _reply_config(interaction_or_ctx, guild, state, user):
 
 # ------------------------------------------------------------ setup flow ----
 
+class _DMInteractionProxy:
+    """Wraps an interaction so handlers can use .guild/.guild_id even
+    when the interaction came from a DM (where both are None). The
+    stored guild comes from the view/modal that created it."""
+    def __init__(self, interaction, guild):
+        self._interaction = interaction
+        self.guild = guild
+        self.guild_id = guild.id if guild is not None else None
+
+    def __getattr__(self, name):
+        return getattr(self._interaction, name)
+
+
 class _TextModal(discord.ui.Modal):
-    def __init__(self, title, label, placeholder="", default="", paragraph=False, on_submit=None):
+    def __init__(self, title, label, placeholder="", default="", paragraph=False, on_submit=None, guild=None):
         super().__init__(title=title, timeout=300)
         self._on_submit = on_submit
+        self.guild = guild
         self.input = discord.ui.TextInput(label=label, placeholder=placeholder,
                                           default=default, required=True,
                                           style=discord.TextStyle.paragraph if paragraph else discord.TextStyle.short)
         self.add_item(self.input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user, interaction.guild):
+        guild = getattr(self, "guild", None) or interaction.guild
+        if not is_authorized(interaction.user, guild):
             try:
                 await interaction.response.send_message(
                     embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
@@ -2881,13 +2984,14 @@ class _TextModal(discord.ui.Modal):
             except discord.DiscordException:
                 pass
             return
-        await self._on_submit(interaction, self.input.value)
+        await self._on_submit(_DMInteractionProxy(interaction, guild), self.input.value)
 
 
 class _TemplateModal(discord.ui.Modal):
-    def __init__(self, on_submit):
+    def __init__(self, on_submit, guild=None):
         super().__init__(title="Set DM template", timeout=300)
         self._on_submit = on_submit
+        self.guild = guild
         self.role_input = discord.ui.TextInput(label="Role name, or 'default'",
                                                placeholder="default", required=True)
         self.msg_input = discord.ui.TextInput(label="Message",
@@ -2897,7 +3001,8 @@ class _TemplateModal(discord.ui.Modal):
         self.add_item(self.msg_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        if not is_authorized(interaction.user, interaction.guild):
+        guild = getattr(self, "guild", None) or interaction.guild
+        if not is_authorized(interaction.user, guild):
             try:
                 await interaction.response.send_message(
                     embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
@@ -2905,15 +3010,26 @@ class _TemplateModal(discord.ui.Modal):
             except discord.DiscordException:
                 pass
             return
-        await self._on_submit(interaction, self.role_input.value, self.msg_input.value)
+        await self._on_submit(_DMInteractionProxy(interaction, guild),
+                              self.role_input.value, self.msg_input.value)
 
 
 class _AuthorizedView(discord.ui.View):
     """Base view: only the bot owner or the server owner may use it."""
 
+    def _guild(self, interaction: discord.Interaction):
+        """The guild this view belongs to — the interaction's guild in
+        a server, or the stored guild when the view was DM'd to the
+        admin (interactions from a DM have no guild)."""
+        return interaction.guild or getattr(self, "guild", None)
+
+    def _guild_id(self, interaction: discord.Interaction):
+        guild = self._guild(interaction)
+        return guild.id if guild is not None else interaction.guild_id
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Only the bot owner or the server owner may press these buttons/selects."""
-        if is_authorized(interaction.user, interaction.guild):
+        if is_authorized(interaction.user, self._guild(interaction)):
             return True
         try:
             await interaction.response.send_message(
@@ -2922,7 +3038,7 @@ class _AuthorizedView(discord.ui.View):
         except discord.DiscordException:
             pass
         try:
-            guild = interaction.guild
+            guild = self._guild(interaction)
             if guild is not None and should_log_denial(guild.id, interaction.user.id):
                 state = load_state(guild.id)
                 await send_log(guild, state, "Button denied",
@@ -3026,9 +3142,9 @@ class DmSetupView(_AuthorizedView):
 
     @discord.ui.button(label="Preview & confirm", style=discord.ButtonStyle.primary)
     async def preview_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm = dm_state(state)
-        guild = interaction.guild
+        guild = self._guild(interaction)
         sample = render_dm_template(
             template_text((dm.get("templates") or {}).get("default")) or _default_dm_template(state, _partner_name(state)),
             interaction.user.mention, interaction.user.name, guild.name,
@@ -3073,16 +3189,16 @@ class DmRolesStepView(_AuthorizedView):
 
     async def _on_remove_roles(self, interaction: discord.Interaction):
         values = (interaction.data or {}).get("values") or []
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         remove_eligible_roles(dm_state(state), [int(v) for v in values])
-        save_state(interaction.guild_id, state)
-        await send_log(interaction.guild, state, "Eligible roles removed",
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "Eligible roles removed",
                        "Removed: " + ", ".join(f"<@&{v}>" for v in values) + ".",
                        actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         # Rebuild the view so the removal dropdown lists only the
         # roles that are still eligible.
-        view = DmRolesStepView(interaction.guild or self.guild)
+        view = DmRolesStepView(self._guild(interaction))
         await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     def _step_embed(self, user):
@@ -3107,10 +3223,10 @@ class DmRolesStepView(_AuthorizedView):
     @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Eligible roles — who gets a DM (up to 25)",
                        min_values=0, max_values=25)
     async def pick_roles(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         set_eligible_roles(dm_state(state), [int(r.id) for r in select.values])
-        save_state(interaction.guild_id, state)
-        await send_log(interaction.guild, state, "Eligible roles updated",
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "Eligible roles updated",
                        "Eligible roles: " + ", ".join(f"<@&{r.id}>" for r in select.values) + "."
                        if select.values else "Eligible roles cleared — nobody gets a DM.",
                        actor=interaction.user,
@@ -3120,11 +3236,11 @@ class DmRolesStepView(_AuthorizedView):
     @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Required roles — member needs ALL of them (up to 5)",
                        min_values=0, max_values=5)
     async def pick_required_roles(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         # Empty selection clears the gate (back to any-eligible-role).
         set_required_roles(dm_state(state), [int(r.id) for r in select.values])
-        save_state(interaction.guild_id, state)
-        await send_log(interaction.guild, state, "Required roles updated",
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "Required roles updated",
                        "Member needs ALL of: " + ", ".join(f"<@&{r.id}>" for r in select.values) + "."
                        if select.values else "Required-roles gate cleared — any eligible role triggers.",
                        actor=interaction.user,
@@ -3133,9 +3249,9 @@ class DmRolesStepView(_AuthorizedView):
 
     @discord.ui.button(label="Priority order", style=discord.ButtonStyle.secondary)
     async def priority_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm = dm_state(state)
-        names = _role_names_map(interaction.guild)
+        names = _role_names_map(self._guild(interaction))
         current = ", ".join(names.get(int(r), str(r)) for r in dm.get("eligible_roles") or [])
 
         async def submit(it, value):
@@ -3154,14 +3270,14 @@ class DmRolesStepView(_AuthorizedView):
 
         await interaction.response.send_modal(_TextModal(
             "Priority order", "Roles in priority order, comma-separated",
-            placeholder="Role A, Role B, Role C", default=current, paragraph=True, on_submit=submit))
+            placeholder="Role A, Role B, Role C", default=current, paragraph=True, on_submit=submit, guild=self._guild(interaction)))
 
     @discord.ui.button(label="Clear required roles", style=discord.ButtonStyle.secondary)
     async def clear_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm_state(state)["required_roles"] = []
-        save_state(interaction.guild_id, state)
-        await send_log(interaction.guild, state, "Required roles cleared",
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "Required roles cleared",
                        "Required-roles gate cleared — any eligible role triggers.",
                        actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
@@ -3169,17 +3285,17 @@ class DmRolesStepView(_AuthorizedView):
 
     @discord.ui.button(label="Clear all eligible", style=discord.ButtonStyle.danger)
     async def clear_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm = dm_state(state)
         remove_eligible_roles(dm, list(dm.get("eligible_roles") or []))
-        save_state(interaction.guild_id, state)
-        await send_log(interaction.guild, state, "Eligible roles cleared",
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "Eligible roles cleared",
                        "All eligible roles removed — nobody gets a DM.",
                        actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         # Rebuild the view: with no eligible roles left there is no
         # removal dropdown to show.
-        view = DmRolesStepView(interaction.guild or self.guild)
+        view = DmRolesStepView(self._guild(interaction))
         await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
@@ -3247,11 +3363,11 @@ class DmMessageStepView(_AuthorizedView):
                            channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
             await it.response.send_message(embed=rnk_success("Template saved", f"Template for **{role_text}** saved.{warn}", user=it.user), ephemeral=True)
 
-        await interaction.response.send_modal(_TemplateModal(submit))
+        await interaction.response.send_modal(_TemplateModal(submit, guild=self._guild(interaction)))
 
     @discord.ui.button(label="Template required roles", style=discord.ButtonStyle.secondary)
     async def template_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        view = DmTemplateRequiredView(interaction.guild or self.guild)
+        view = DmTemplateRequiredView(self._guild(interaction))
         await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="Footer", style=discord.ButtonStyle.secondary)
@@ -3268,7 +3384,7 @@ class DmMessageStepView(_AuthorizedView):
 
         await interaction.response.send_modal(_TextModal(
             "DM footer", "Custom footer for role-gated DMs (empty = default)",
-            placeholder="e.g. 🪄 • {server}", paragraph=True, on_submit=submit))
+            placeholder="e.g. 🪄 • {server}", paragraph=True, on_submit=submit, guild=self._guild(interaction)))
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3324,25 +3440,25 @@ class DmTemplateRequiredView(_AuthorizedView):
 
     async def _on_pick_template(self, interaction: discord.Interaction):
         values = (interaction.data or {}).get("values") or []
-        view = DmTemplateRequiredView(interaction.guild or self.guild,
+        view = DmTemplateRequiredView(self._guild(interaction),
                                       template_key=values[0] if values else "default")
         await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     async def _on_pick_required(self, interaction: discord.Interaction):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm = dm_state(state)
         values = (interaction.data or {}).get("values") or []
         set_template_required_roles(dm, self.template_key, [int(v) for v in values])
-        save_state(interaction.guild_id, state)
-        names = _role_names_map(interaction.guild)
+        save_state(self._guild_id(interaction), state)
+        names = _role_names_map(self._guild(interaction))
         label = "default" if self.template_key == "default" else names.get(int(self.template_key), self.template_key)
-        await send_log(interaction.guild, state, "Template requirements updated",
+        await send_log(self._guild(interaction), state, "Template requirements updated",
                        f"The **{label}** template now needs ALL of: "
                        + ", ".join(f"<@&{v}>" for v in values) + "."
                        if values else f"The **{label}** template has no required roles now.",
                        actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-        view = DmTemplateRequiredView(interaction.guild or self.guild,
+        view = DmTemplateRequiredView(self._guild(interaction),
                                       template_key=self.template_key)
         await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
@@ -3382,24 +3498,24 @@ class DmSettingsStepView(_AuthorizedView):
     @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Log channel",
                        channel_types=[discord.ChannelType.text], min_values=0, max_values=1)
     async def pick_log(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm = dm_state(state)
         old_id = dm.get("log_channel_id")
         new_id = int(select.values[0].id) if select.values else None
         if old_id and old_id != new_id:
-            await _delete_log_webhook(interaction.guild, state, old_id)
+            await _delete_log_webhook(self._guild(interaction), state, old_id)
         dm["log_channel_id"] = new_id
-        save_state(interaction.guild_id, state)
+        save_state(self._guild_id(interaction), state)
         if new_id:
             # Creates 🪄's own webhook in the new channel on the spot.
-            await send_log(interaction.guild, state, "Log channel updated",
+            await send_log(self._guild(interaction), state, "Log channel updated",
                            f"DM logs will go to <#{new_id}>.", actor=interaction.user,
                            channel_id=new_id)
         await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
     @discord.ui.button(label="Timeout", style=discord.ButtonStyle.secondary)
     async def timeout_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm = dm_state(state)
 
         async def submit(it, value):
@@ -3418,11 +3534,11 @@ class DmSettingsStepView(_AuthorizedView):
 
         await interaction.response.send_modal(_TextModal(
             "Pending timeout", "Hours before a pending DM expires",
-            placeholder="72", default=str(dm.get("pending_timeout_hours") or 72), on_submit=submit))
+            placeholder="72", default=str(dm.get("pending_timeout_hours") or 72), on_submit=submit, guild=self._guild(interaction)))
 
     @discord.ui.button(label="Network name", style=discord.ButtonStyle.secondary)
     async def network_name_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
 
         async def submit(it, value):
             st = load_state(it.guild_id)
@@ -3444,7 +3560,7 @@ class DmSettingsStepView(_AuthorizedView):
 
         await interaction.response.send_modal(_TextModal(
             "Network name", "Custom network name, or 'clear' to reset",
-            placeholder="Fugazi × /room", default=state.get("network_name") or "", on_submit=submit))
+            placeholder="Fugazi × /room", default=state.get("network_name") or "", on_submit=submit, guild=self._guild(interaction)))
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3458,10 +3574,10 @@ class DmConfirmView(_AuthorizedView):
 
     @discord.ui.button(label="Confirm — go live", style=discord.ButtonStyle.primary)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
+        state = load_state(self._guild_id(interaction))
         dm_state(state)["paused"] = False
-        save_state(interaction.guild_id, state)
-        await send_log(interaction.guild, state, "DM system live",
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "DM system live",
                        "Role-gated welcome DMs are on.", actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=rnk_success(
@@ -3490,7 +3606,7 @@ async def dmsetup_slash(interaction: discord.Interaction):
 async def dmsetup_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     embed = rnk_status("DM setup", "\n".join(_dm_summary_lines(ctx.guild, state)), user=ctx.author)
-    await ctx.send(embed=embed, view=DmSetupView(ctx.guild))
+    await _prefix_reply(ctx, embed=embed, view=DmSetupView(ctx.guild))
 
 
 # -------------------------------------------------------- slash: dmroles ---
@@ -3555,7 +3671,7 @@ tree.add_command(dmroles_group)
 @client.group(name="dmroles", invoke_without_command=True)
 @_prefix_dm_admin()
 async def dmroles_prefix(ctx: commands.Context):
-    await ctx.send(embed=rnk_info("dmroles", "Usage: `,dmroles add @role` / `,dmroles remove @role` / `,dmroles list`", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("dmroles", "Usage: `,dmroles add @role` / `,dmroles remove @role` / `,dmroles list`", user=ctx.author))
 
 
 @dmroles_prefix.command(name="add")
@@ -3564,14 +3680,14 @@ async def dmroles_add_prefix(ctx: commands.Context, role: discord.Role):
     state = load_state(ctx.guild.id)
     dm = dm_state(state)
     if int(role.id) in [int(r) for r in dm.get("eligible_roles") or []]:
-        await ctx.send(embed=rnk_info("Already eligible", f"{role.mention} is already DM-eligible.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_info("Already eligible", f"{role.mention} is already DM-eligible.", user=ctx.author))
         return
     dm["eligible_roles"].append(int(role.id))
     save_state(ctx.guild.id, state)
     await send_log(ctx.guild, state, "Eligible role added",
                    f"{role.mention} is now DM-eligible.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Role added", f"{role.mention} is now DM-eligible.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Role added", f"{role.mention} is now DM-eligible.", user=ctx.author))
 
 
 @dmroles_prefix.command(name="remove")
@@ -3584,7 +3700,7 @@ async def dmroles_remove_prefix(ctx: commands.Context, role: discord.Role):
     await send_log(ctx.guild, state, "Eligible role removed",
                    f"{role.mention} no longer triggers welcome DMs.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Role removed", f"{role.mention} no longer triggers welcome DMs.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Role removed", f"{role.mention} no longer triggers welcome DMs.", user=ctx.author))
 
 
 @dmroles_prefix.command(name="list")
@@ -3594,7 +3710,7 @@ async def dmroles_list_prefix(ctx: commands.Context):
     dm = dm_state(state)
     names = _role_names_map(ctx.guild)
     lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("eligible_roles") or [])]
-    await ctx.send(embed=rnk_status("DM-eligible roles", "\n".join(lines) or "None set.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_status("DM-eligible roles", "\n".join(lines) or "None set.", user=ctx.author))
 
 
 # ----------------------------------------------------- slash: dmrequired ---
@@ -3660,7 +3776,7 @@ tree.add_command(dmrequired_group)
 @client.group(name="dmrequired", invoke_without_command=True)
 @_prefix_dm_admin()
 async def dmrequired_prefix(ctx: commands.Context):
-    await ctx.send(embed=rnk_info("dmrequired", "Usage: `,dmrequired add @role` / `,dmrequired remove @role` / `,dmrequired list`", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("dmrequired", "Usage: `,dmrequired add @role` / `,dmrequired remove @role` / `,dmrequired list`", user=ctx.author))
 
 
 @dmrequired_prefix.command(name="add")
@@ -3669,10 +3785,10 @@ async def dmrequired_add_prefix(ctx: commands.Context, role: discord.Role):
     state = load_state(ctx.guild.id)
     dm = dm_state(state)
     if int(role.id) in [int(r) for r in dm.get("required_roles") or []]:
-        await ctx.send(embed=rnk_info("Already required", f"{role.mention} is already a required role.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_info("Already required", f"{role.mention} is already a required role.", user=ctx.author))
         return
     if len(dm.get("required_roles") or []) >= DM_MAX_REQUIRED_ROLES:
-        await ctx.send(embed=rnk_error("Role limit reached", f"Max {DM_MAX_REQUIRED_ROLES} required roles.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Role limit reached", f"Max {DM_MAX_REQUIRED_ROLES} required roles.", user=ctx.author))
         return
     dm["required_roles"].append(int(role.id))
     save_state(ctx.guild.id, state)
@@ -3680,7 +3796,7 @@ async def dmrequired_add_prefix(ctx: commands.Context, role: discord.Role):
                    f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Required role added", f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Required role added", f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.", user=ctx.author))
 
 
 @dmrequired_prefix.command(name="remove")
@@ -3694,7 +3810,7 @@ async def dmrequired_remove_prefix(ctx: commands.Context, role: discord.Role):
                    f"{role.mention} is no longer required for the welcome DM.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Required role removed", f"{role.mention} is no longer required for the welcome DM.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Required role removed", f"{role.mention} is no longer required for the welcome DM.", user=ctx.author))
 
 
 @dmrequired_prefix.command(name="list")
@@ -3704,7 +3820,7 @@ async def dmrequired_list_prefix(ctx: commands.Context):
     dm = dm_state(state)
     names = _role_names_map(ctx.guild)
     lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("required_roles") or [])]
-    await ctx.send(embed=rnk_status("DM-required roles (all needed)", "\n".join(lines) or "None set — any eligible role triggers the DM.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_status("DM-required roles (all needed)", "\n".join(lines) or "None set — any eligible role triggers the DM.", user=ctx.author))
 
 
 # -------------------------------------------- slash: dmtemplaterequired ---
@@ -3876,7 +3992,7 @@ tree.add_command(dmtemplaterequired_group)
 @client.group(name="dmtemplaterequired", invoke_without_command=True)
 @_prefix_dm_admin()
 async def dmtemplaterequired_prefix(ctx: commands.Context):
-    await ctx.send(embed=rnk_info(
+    await _prefix_reply(ctx, embed=rnk_info(
         "dmtemplaterequired",
         "Usage: `,dmtemplaterequired add <@role|default> @req1 [@req2]` / "
         "`remove <@role|default> @req` / `list [@role|default]` / `clear [@role|default]`",
@@ -3889,13 +4005,13 @@ async def dmtemplaterequired_add_prefix(ctx: commands.Context, target: str = "de
                                         *required: discord.Role):
     key = _resolve_template_target(ctx.guild, target)
     if key is None:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Template not found",
             f"No role called '{target}'. Use 'default' or an @role mention.",
             user=ctx.author))
         return
     if not required:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Missing role",
             "Usage: `,dmtemplaterequired add <@role|default> @req1 [@req2]`",
             user=ctx.author))
@@ -3905,7 +4021,7 @@ async def dmtemplaterequired_add_prefix(ctx: commands.Context, target: str = "de
     current = get_template_required_roles(dm, key)
     added = [int(r.id) for r in required if int(r.id) not in current]
     if len(current) + len(added) > DM_MAX_TEMPLATE_REQUIRED_ROLES:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Role limit reached",
             f"Max {DM_MAX_TEMPLATE_REQUIRED_ROLES} required roles per template.",
             user=ctx.author))
@@ -3918,7 +4034,7 @@ async def dmtemplaterequired_add_prefix(ctx: commands.Context, target: str = "de
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     req = ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key))
-    await ctx.send(embed=rnk_success(
+    await _prefix_reply(ctx, embed=rnk_success(
         "Template requirement added",
         f"The **{_template_key_label(ctx.guild, key)}** template now only applies to members who have ALL of: {req}.",
         user=ctx.author))
@@ -3930,13 +4046,13 @@ async def dmtemplaterequired_remove_prefix(ctx: commands.Context, target: str = 
                                            required: discord.Role = None):
     key = _resolve_template_target(ctx.guild, target)
     if key is None:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Template not found",
             f"No role called '{target}'. Use 'default' or an @role mention.",
             user=ctx.author))
         return
     if required is None:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Missing role",
             "Usage: `,dmtemplaterequired remove <@role|default> @req`",
             user=ctx.author))
@@ -3951,7 +4067,7 @@ async def dmtemplaterequired_remove_prefix(ctx: commands.Context, target: str = 
                    f"**{_template_key_label(ctx.guild, key)}** template.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success(
+    await _prefix_reply(ctx, embed=rnk_success(
         "Template requirement removed",
         f"{required.mention} is no longer required for the **{_template_key_label(ctx.guild, key)}** template.",
         user=ctx.author))
@@ -3962,7 +4078,7 @@ async def dmtemplaterequired_remove_prefix(ctx: commands.Context, target: str = 
 async def dmtemplaterequired_list_prefix(ctx: commands.Context, target: str = "default"):
     key = _resolve_template_target(ctx.guild, target)
     if key is None:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Template not found",
             f"No role called '{target}'. Use 'default' or an @role mention.",
             user=ctx.author))
@@ -3972,13 +4088,13 @@ async def dmtemplaterequired_list_prefix(ctx: commands.Context, target: str = "d
     required = get_template_required_roles(dm, key)
     label = _template_key_label(ctx.guild, key)
     if not required:
-        await ctx.send(embed=rnk_info(
+        await _prefix_reply(ctx, embed=rnk_info(
             "No template requirements",
             f"The **{label}** template has no required roles.",
             user=ctx.author))
         return
     lines = [f"{i+1}. <@&{r}>" for i, r in enumerate(required)]
-    await ctx.send(embed=rnk_status(
+    await _prefix_reply(ctx, embed=rnk_status(
         f"Template requirements — {label}", "\n".join(lines), user=ctx.author))
 
 
@@ -3987,7 +4103,7 @@ async def dmtemplaterequired_list_prefix(ctx: commands.Context, target: str = "d
 async def dmtemplaterequired_clear_prefix(ctx: commands.Context, target: str = "default"):
     key = _resolve_template_target(ctx.guild, target)
     if key is None:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "Template not found",
             f"No role called '{target}'. Use 'default' or an @role mention.",
             user=ctx.author))
@@ -4000,7 +4116,7 @@ async def dmtemplaterequired_clear_prefix(ctx: commands.Context, target: str = "
                    f"The **{_template_key_label(ctx.guild, key)}** template has no required roles now.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success(
+    await _prefix_reply(ctx, embed=rnk_success(
         "Template requirements cleared",
         f"The **{_template_key_label(ctx.guild, key)}** template has no required roles now.",
         user=ctx.author))
@@ -4040,13 +4156,13 @@ async def dmtemplate_slash(interaction: discord.Interaction, message: str, role:
 @_prefix_dm_admin()
 async def dmtemplate_prefix(ctx: commands.Context, role: discord.Role = None, *, message: str = ""):
     if not message.strip():
-        await ctx.send(embed=rnk_error("Missing message", "Usage: `,dmtemplate [@role] <message>` — leave the role out for the default template.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Missing message", "Usage: `,dmtemplate [@role] <message>` — leave the role out for the default template.", user=ctx.author))
         return
     cleaned, had_ping = sanitize_dm_text(message)
     try:
         validate_welcome_message(cleaned)
     except ValueError as e:
-        await ctx.send(embed=rnk_error("Invalid template", str(e), user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Invalid template", str(e), user=ctx.author))
         return
     state = load_state(ctx.guild.id)
     dm = dm_state(state)
@@ -4061,7 +4177,7 @@ async def dmtemplate_prefix(ctx: commands.Context, role: discord.Role = None, *,
     await send_log(ctx.guild, state, "Template saved",
                    f"Template for **{label}** updated.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Template saved", f"Template for **{label}** saved.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Template saved", f"Template for **{label}** saved.", user=ctx.author))
 
 
 # ----------------------------------------------------- slash: dmpriority ---
@@ -4109,7 +4225,7 @@ async def dmpriority_prefix(ctx: commands.Context, *, order: str = ""):
     dm = dm_state(state)
     names = _role_names_map(ctx.guild)
     lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("eligible_roles") or [])]
-    await ctx.send(embed=rnk_status("DM priority", "\n".join(lines) or "No eligible roles set.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_status("DM priority", "\n".join(lines) or "No eligible roles set.", user=ctx.author))
 
 
 # --------------------------------------------------------- slash: dmtest ---
@@ -4159,7 +4275,7 @@ async def dmtest_prefix(ctx: commands.Context, user: discord.Member):
     state = load_state(guild.id)
     tpl, rid, rname = _choose_dm_for_member(guild, state, user)
     if rid is None:
-        await ctx.send(embed=rnk_error("No eligible role", f"{user.mention} has no DM-eligible role.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("No eligible role", f"{user.mention} has no DM-eligible role.", user=ctx.author))
         return
     template = tpl if tpl is not None else _default_dm_template_for(state, _partner_name(state), [int(r.id) for r in getattr(user, "roles", [])])
     text, _ = _render_gated_dm(guild, state, user, template, rname, _partner_name(state))
@@ -4170,13 +4286,13 @@ async def dmtest_prefix(ctx: commands.Context, user: discord.Member):
                                    network_name=_network_name(state, guild.name))
     status, detail = await _attempt_dm_send(user, embed)
     if status == "sent":
-        await ctx.send(embed=rnk_success("Test DM sent", f"Delivered to {user.mention} (role: **{rname}**).", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_success("Test DM sent", f"Delivered to {user.mention} (role: **{rname}**).", user=ctx.author))
         await send_log(guild, state, "Test DM sent",
                        f"Test DM delivered to {user.mention} (role: **{rname}**).",
                        actor=ctx.author,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     else:
-        await ctx.send(embed=rnk_error("Test DM failed", "DMs closed." if status == "closed" else (detail or "Discord error."), user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Test DM failed", "DMs closed." if status == "closed" else (detail or "Discord error."), user=ctx.author))
         await send_log(guild, state, "Test DM failed",
                        f"Test DM to {user.mention} failed.", actor=ctx.author,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
@@ -4202,7 +4318,7 @@ async def dmstats_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     dm = dm_state(state)
     counts = dm_stats_last_7d(dm.get("events") or [], len(dm.get("pending") or {}))
-    await ctx.send(embed=rnk_status("DM stats — last 7 days", "", user=ctx.author,
+    await _prefix_reply(ctx, embed=rnk_status("DM stats — last 7 days", "", user=ctx.author,
         fields=[("Sent", str(counts["sent"]), True), ("Failed", str(counts["failed"]), True),
                 ("Pending", str(counts["pending"]), True), ("Expired", str(counts["expired"]), True)]))
 
@@ -4243,7 +4359,7 @@ async def dmpause_prefix(ctx: commands.Context):
     await send_log(ctx.guild, state, "DMs paused",
                    "Role-gated DMs are off. Config is kept.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_info("DMs paused", "Role-gated DMs are off. Config is kept.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("DMs paused", "Role-gated DMs are off. Config is kept.", user=ctx.author))
 
 
 @client.command(name="dmresume")
@@ -4255,7 +4371,7 @@ async def dmresume_prefix(ctx: commands.Context):
     await send_log(ctx.guild, state, "DMs resumed",
                    "Role-gated DMs are on again.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("DMs resumed", "Role-gated DMs are on again.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("DMs resumed", "Role-gated DMs are on again.", user=ctx.author))
     await _resume_pending_for_guild(ctx.guild)
 
 
@@ -4272,7 +4388,7 @@ async def dmconfig_slash(interaction: discord.Interaction):
 @_prefix_dm_admin()
 async def dmconfig_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
-    await ctx.send(embed=await _reply_config(ctx, ctx.guild, state, ctx.author))
+    await _prefix_reply(ctx, embed=await _reply_config(ctx, ctx.guild, state, ctx.author))
 
 
 # ------------------------------------------------------ slash: dmadminrole -
@@ -4301,7 +4417,7 @@ async def dmadminrole_prefix(ctx: commands.Context, role: discord.Role = None):
                    f"DM admin role is now {role.mention}." if role else "DM admin role cleared.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Admin role updated", f"DM admin role is now {role.mention}. (It no longer grants access on its own.)" if role else "DM admin role cleared. (Only the bot owner and server owner can use 🪄.)", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Admin role updated", f"DM admin role is now {role.mention}. (It no longer grants access on its own.)" if role else "DM admin role cleared. (Only the bot owner and server owner can use 🪄.)", user=ctx.author))
 
 
 # ---------------------------------------------------------- slash: dmfooter -
@@ -4330,7 +4446,7 @@ async def dmfooter_prefix(ctx: commands.Context, *, text: str = ""):
     await send_log(ctx.guild, state, "DM footer updated",
                    "Custom DM footer saved.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Footer updated", "Custom DM footer saved.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Footer updated", "Custom DM footer saved.", user=ctx.author))
 
 
 # ----------------------------------------------------------- slash: dmdata -
@@ -4357,7 +4473,7 @@ tree.add_command(dmdata_group)
 @client.group(name="dmdata", invoke_without_command=True)
 @_prefix_dm_admin()
 async def dmdata_prefix(ctx: commands.Context):
-    await ctx.send(embed=rnk_info("dmdata", "Usage: `,dmdata forget @user`", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("dmdata", "Usage: `,dmdata forget @user`", user=ctx.author))
 
 
 @dmdata_prefix.command(name="forget")
@@ -4372,7 +4488,7 @@ async def dmdata_forget_prefix(ctx: commands.Context, user: discord.Member):
                    f"Deleted {user.mention}'s sent and pending DM records.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("User forgotten", f"Deleted {user.mention}'s sent and pending DM records in this server.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("User forgotten", f"Deleted {user.mention}'s sent and pending DM records in this server.", user=ctx.author))
 
 
 # ------------------------------------------------- network: sharedroles ----
@@ -4399,7 +4515,7 @@ async def network_sharedroles(interaction: discord.Interaction, mode: str):
 
 @client.group(name="network", invoke_without_command=True)
 async def network_prefix(ctx: commands.Context):
-    await ctx.send(embed=rnk_info("network", "Usage: `,network sharedroles on|off`", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("network", "Usage: `,network sharedroles on|off`", user=ctx.author))
 
 
 @network_prefix.command(name="sharedroles")
@@ -4411,7 +4527,7 @@ async def network_sharedroles_prefix(ctx: commands.Context, mode: str = "off"):
     await send_log(ctx.guild, state, "Shared roles " + ("on" if mode.lower() == "on" else "off"),
                    "Shared-role list updated.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Shared roles " + ("on" if mode.lower() == "on" else "off"), "Shared-role list updated.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Shared roles " + ("on" if mode.lower() == "on" else "off"), "Shared-role list updated.", user=ctx.author))
 
 
 # ------------------------------------------------------- prefix: logwebhook -
@@ -4419,7 +4535,7 @@ async def network_sharedroles_prefix(ctx: commands.Context, mode: str = "off"):
 @client.group(name="logwebhook", invoke_without_command=True)
 @_prefix_dm_admin()
 async def logwebhook_prefix(ctx: commands.Context):
-    await ctx.send(embed=rnk_info(
+    await _prefix_reply(ctx, embed=rnk_info(
         "logwebhook",
         "Usage: `,logwebhook status` / `,logwebhook test` / `,logwebhook refresh`\n"
         "No URL to paste — 🪄 creates its own webhook in the log channel automatically.",
@@ -4430,7 +4546,7 @@ async def logwebhook_prefix(ctx: commands.Context):
 @_prefix_dm_admin()
 async def logwebhook_status_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
-    await ctx.send(embed=rnk_status(
+    await _prefix_reply(ctx, embed=rnk_status(
         "Log webhook", "\n".join(_logwebhook_status_lines(ctx.guild, state)),
         user=ctx.author))
 
@@ -4441,7 +4557,7 @@ async def logwebhook_test_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
     if not channel_id:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "No log channel",
             "Set a log channel first — `/icon logchannel #channel` or /dmsetup → 3) Settings.",
             user=ctx.author))
@@ -4450,14 +4566,14 @@ async def logwebhook_test_prefix(ctx: commands.Context):
                             "This is a test log — if you can see it, logging works.",
                             actor=ctx.author, channel_id=channel_id)
     if result == "webhook":
-        await ctx.send(embed=rnk_success("Test sent via webhook", "The test log went through 🪄's own webhook.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_success("Test sent via webhook", "The test log went through 🪄's own webhook.", user=ctx.author))
     elif result == "channel":
-        await ctx.send(embed=rnk_warning(
+        await _prefix_reply(ctx, embed=rnk_warning(
             "Test posted as a normal message",
             "The webhook isn't available — 🪄 needs the **Manage Webhooks** permission in the log channel.",
             user=ctx.author))
     else:
-        await ctx.send(embed=rnk_error("Test failed", "I couldn't post in the log channel.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Test failed", "I couldn't post in the log channel.", user=ctx.author))
 
 
 @logwebhook_prefix.command(name="refresh")
@@ -4466,7 +4582,7 @@ async def logwebhook_refresh_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
     if not channel_id:
-        await ctx.send(embed=rnk_error(
+        await _prefix_reply(ctx, embed=rnk_error(
             "No log channel",
             "Set a log channel first — `/icon logchannel #channel` or /dmsetup → 3) Settings.",
             user=ctx.author))
@@ -4477,14 +4593,14 @@ async def logwebhook_refresh_prefix(ctx: commands.Context):
                             "🪄's log webhook was recreated.",
                             actor=ctx.author, channel_id=channel_id)
     if result == "webhook":
-        await ctx.send(embed=rnk_success("Webhook refreshed", "A fresh webhook was created.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_success("Webhook refreshed", "A fresh webhook was created.", user=ctx.author))
     elif result == "channel":
-        await ctx.send(embed=rnk_warning(
+        await _prefix_reply(ctx, embed=rnk_warning(
             "Refresh posted as a normal message",
             "I couldn't create a webhook — 🪄 needs the **Manage Webhooks** permission in the log channel.",
             user=ctx.author))
     else:
-        await ctx.send(embed=rnk_error("Refresh failed", "I couldn't post in the log channel.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Refresh failed", "I couldn't post in the log channel.", user=ctx.author))
 
 
 # ------------------------------------------------- mass DM / broadcast ----
@@ -4868,19 +4984,19 @@ class BroadcastConfirmView(_AuthorizedView):
                    "role_id": int(self.role.id) if self.role else None,
                    "batch_size": int(self.batch_size), "delay_seconds": int(self.delay_seconds),
                    "targets": [int(t) for t in self.targets]}
-        if not needs_second_approval(interaction.guild, interaction.user.id):
+        if not needs_second_approval(self._guild(interaction), interaction.user.id):
             # No second approval needed: either Elijah bypasses the
             # two-person rule, or one person is both approvers
             # (Elijah owns the server) — the confirm step alone is
             # enough, no approval DM is sent.
-            bid = _create_broadcast_record(interaction.guild_id, self.author.id, payload)
-            _broadcast_tasks[interaction.guild_id] = asyncio.create_task(_run_broadcast(interaction.guild_id, bid))
-            state = load_state(interaction.guild_id)
+            bid = _create_broadcast_record(self._guild_id(interaction), self.author.id, payload)
+            _broadcast_tasks[self._guild_id(interaction)] = asyncio.create_task(_run_broadcast(self._guild_id(interaction), bid))
+            state = load_state(self._guild_id(interaction))
             prog = broadcast_progress(((dm_state(state).get("broadcasts") or {}).get(bid) or {}))
             bypass_note = ("two-person approval bypassed (bot owner)"
                            if bypasses_approval(interaction.user.id)
                            else "no second approver — one person is both")
-            await send_log(interaction.guild, state, "Broadcast started",
+            await send_log(self._guild(interaction), state, "Broadcast started",
                            f"Broadcast **{bid}** is sending to {prog['total']} members in "
                            f"{prog['batches_total']} batches ({bypass_note}).",
                            actor=interaction.user,
@@ -4891,15 +5007,15 @@ class BroadcastConfirmView(_AuthorizedView):
             return
         # Two-person approval: nothing sends until the other approver
         # taps Approve on the DM the bot just sent them.
-        state = load_state(interaction.guild_id)
-        ap, status = await _request_approval(interaction.guild, state, "dmall", interaction.user, payload)
+        state = load_state(self._guild_id(interaction))
+        ap, status = await _request_approval(self._guild(interaction), state, "dmall", interaction.user, payload)
         if status == "sent":
             await interaction.response.edit_message(embed=rnk_info(
                 "Waiting for approval",
                 f"Nothing sent yet — I DM'd <@{ap['approver_id']}> to approve this broadcast. "
                 f"They have {APPROVAL_TIMEOUT_MINUTES} minutes; if they deny it or don't answer, nothing sends.",
                 user=interaction.user), view=None)
-            await _log_dm(interaction.guild, state, "Approval requested",
+            await _log_dm(self._guild(interaction), state, "Approval requested",
                           f"<@{interaction.user.id}> started a mass DM to {len(self.targets)} members — waiting on <@{ap['approver_id']}>.")
         else:
             reason = "their DMs are closed" if status == "closed" else "I couldn't reach them"
@@ -4907,13 +5023,13 @@ class BroadcastConfirmView(_AuthorizedView):
                 "Approval failed",
                 f"I couldn't DM <@{ap['approver_id']}> for approval ({reason}) — the broadcast was cancelled. Nothing was sent.",
                 user=interaction.user), view=None)
-            await _log_dm(interaction.guild, state, "Approval failed",
+            await _log_dm(self._guild(interaction), state, "Approval failed",
                           f"Mass DM by <@{interaction.user.id}> cancelled — couldn't DM <@{ap['approver_id']}> for approval ({reason}).")
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
-        await send_log(interaction.guild, state, "Broadcast cancelled",
+        state = load_state(self._guild_id(interaction))
+        await send_log(self._guild(interaction), state, "Broadcast cancelled",
                        "The broadcast was cancelled before sending — nothing was sent.",
                        actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
@@ -4997,11 +5113,11 @@ async def dmall_prefix(ctx: commands.Context, *, args: str = ""):
             await dmallresume_prefix(ctx)
         return
     if not text:
-        await ctx.send(embed=rnk_error("Empty message", "Usage: `,dmall <message>` — or `,dmall status` / `,dmall cancel` / `,dmall resume`.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Empty message", "Usage: `,dmall <message>` — or `,dmall status` / `,dmall cancel` / `,dmall resume`.", user=ctx.author))
         return
 
     async def respond(embed, view):
-        await ctx.send(embed=embed, view=view)
+        await _prefix_reply(ctx, embed=embed, view=view)
 
     await _start_dmall_flow(ctx, ctx.guild, ctx.author, text, None, BROADCAST_DEFAULT_BATCH, BROADCAST_DEFAULT_DELAY, respond)
 
@@ -5033,11 +5149,11 @@ async def dmrole_slash(interaction: discord.Interaction, role: discord.Role, mes
 @_prefix_broadcast_admin()
 async def dmrole_prefix(ctx: commands.Context, role: discord.Role, *, message: str = ""):
     if not (message or "").strip():
-        await ctx.send(embed=rnk_error("Empty message", "Usage: `,dmrole @role <message>`.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("Empty message", "Usage: `,dmrole @role <message>`.", user=ctx.author))
         return
 
     async def respond(embed, view):
-        await ctx.send(embed=embed, view=view)
+        await _prefix_reply(ctx, embed=embed, view=view)
 
     await _start_dmall_flow(ctx, ctx.guild, ctx.author, message, role, BROADCAST_DEFAULT_BATCH, BROADCAST_DEFAULT_DELAY, respond)
 
@@ -5066,10 +5182,10 @@ async def dmallstatus_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     bc = _latest_broadcast(state)
     if bc is None:
-        await ctx.send(embed=rnk_info("No broadcasts", "No broadcast has been run in this server yet.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_info("No broadcasts", "No broadcast has been run in this server yet.", user=ctx.author))
         return
     prog = broadcast_progress(bc)
-    await ctx.send(embed=rnk_status(f"Broadcast {bc['id']} — {bc.get('status', '?')}", "", user=ctx.author,
+    await _prefix_reply(ctx, embed=rnk_status(f"Broadcast {bc['id']} — {bc.get('status', '?')}", "", user=ctx.author,
         fields=[("Sent", str(prog["sent"]), True), ("Failed", str(prog["failed"]), True),
                 ("Remaining", str(prog["remaining"]), True), ("Total", str(prog["total"]), True)]))
 
@@ -5101,7 +5217,7 @@ async def dmallcancel_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     bc = _latest_broadcast(state)
     if bc is None or bc.get("status") != "running":
-        await ctx.send(embed=rnk_info("Nothing running", "No broadcast is running right now.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_info("Nothing running", "No broadcast is running right now.", user=ctx.author))
         return
     bc["status"] = "cancelled"
     save_state(ctx.guild.id, state)
@@ -5111,7 +5227,7 @@ async def dmallcancel_prefix(ctx: commands.Context):
     await send_log(ctx.guild, state, "Broadcast cancelled",
                    "Stopped. Sent records are kept.", actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_info("Broadcast cancelled", "Stopped. Sent records are kept, so resume won't re-DM anyone.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("Broadcast cancelled", "Stopped. Sent records are kept, so resume won't re-DM anyone.", user=ctx.author))
 
 
 @tree.command(name="dmallresume", description="Resume the latest broadcast from where it stopped")
@@ -5142,11 +5258,11 @@ async def dmallresume_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     bc = _latest_broadcast(state)
     if bc is None:
-        await ctx.send(embed=rnk_error("No broadcast", "No broadcast to resume.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_error("No broadcast", "No broadcast to resume.", user=ctx.author))
         return
     prog = broadcast_progress(bc)
     if bc.get("status") == "done" or prog["remaining"] == 0:
-        await ctx.send(embed=rnk_info("Already done", "That broadcast already finished.", user=ctx.author))
+        await _prefix_reply(ctx, embed=rnk_info("Already done", "That broadcast already finished.", user=ctx.author))
         return
     bc["status"] = "running"
     save_state(ctx.guild.id, state)
@@ -5155,7 +5271,7 @@ async def dmallresume_prefix(ctx: commands.Context):
                    f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await ctx.send(embed=rnk_success("Broadcast resumed", f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left.", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_success("Broadcast resumed", f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left.", user=ctx.author))
 
 
 
@@ -5300,7 +5416,7 @@ async def help_prefix(ctx: commands.Context):
     """`,help` — the prefix version of `/icon help`. There was no prefix
     help command before, so `,help` fell through to the generic error
     handler. This lists the same cheat-sheet as the slash version."""
-    await ctx.send(embed=rnk_info(
+    await _prefix_reply(ctx, embed=rnk_info(
         "🪄 — how to use it",
         "Rotates your server icon, links two servers, and DMs new members.",
         user=ctx.author,
@@ -5325,47 +5441,55 @@ async def help_prefix(ctx: commands.Context):
 
 @client.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    # Unknown command (e.g. a typo) is not a crash — say so once, plainly.
+    # Prefix replies are private: unknown commands and errors go to the
+    # invoker by DM (via _prefix_reply). An unauthorized user gets
+    # nothing visible in the channel at all — the denial is DM'd if
+    # possible, otherwise the bot stays silent.
     if isinstance(error, commands.CommandNotFound):
-        try:
-            await ctx.send(embed=rnk_info(
-                "Unknown command",
-                f"I don't know `,{ctx.invoked_with}` — try `,help` for the list.",
-                user=ctx.author))
-        except discord.DiscordException:
-            pass
+        await _prefix_reply(ctx, rnk_info(
+            "Unknown command",
+            f"I don't know `,{ctx.invoked_with}` — try `,help`.",
+            user=ctx.author))
         return
     if isinstance(error, commands.CheckFailure):
-        msg = NOT_AUTHORIZED_MSG
-    elif isinstance(error, commands.BadArgument):
-        msg = "I couldn't read that argument — check the role/user you mentioned."
-    elif isinstance(error, commands.MissingRequiredArgument):
-        msg = "Missing an argument — check the command usage."
-    else:
-        log.exception("Prefix command error: %s", error)
-        msg = "Something went wrong. Try again."
-    if ctx.guild is not None:
         try:
-            _state = load_state(ctx.guild.id)
-            if isinstance(error, commands.CheckFailure):
+            await ctx.message.delete()
+        except Exception:
+            pass
+        try:
+            await ctx.author.send(embed=rnk_error(
+                "Not allowed", NOT_AUTHORIZED_MSG, user=ctx.author))
+        except discord.DiscordException:
+            pass
+        if ctx.guild is not None:
+            try:
+                _state = load_state(ctx.guild.id)
                 if should_log_denial(ctx.guild.id, ctx.author.id):
                     await send_log(ctx.guild, _state, "Command denied",
                                    f"<@{ctx.author.id}> tried to use `,{ctx.invoked_with}` but isn't "
                                    "the bot owner or the server owner.",
                                    actor=ctx.author,
                                    channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
-            else:
-                await send_log(ctx.guild, _state, "Command error",
-                               f"`,{ctx.invoked_with}` failed: {type(error).__name__}.",
-                               actor=ctx.author,
-                               channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
+            except Exception:
+                pass
+        return
+    if isinstance(error, commands.BadArgument):
+        msg = "Couldn't read that — check the role/user."
+    elif isinstance(error, commands.MissingRequiredArgument):
+        msg = "Missing an argument — check the usage."
+    else:
+        log.exception("Prefix command error: %s", error)
+        msg = "Something went wrong. Try again."
+    if ctx.guild is not None:
+        try:
+            _state = load_state(ctx.guild.id)
+            await send_log(ctx.guild, _state, "Command error",
+                           f"`,{ctx.invoked_with}` failed: {type(error).__name__}.",
+                           actor=ctx.author,
+                           channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
         except Exception:
             pass
-    try:
-        await ctx.send(embed=rnk_error("Something went wrong", msg, user=ctx.author))
-    except discord.DiscordException:
-        pass
-
+    await _prefix_reply(ctx, rnk_error("Something went wrong", msg, user=ctx.author))
 
 
 def main():
