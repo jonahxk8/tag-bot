@@ -1144,7 +1144,7 @@ async def _prefix_reply(ctx: commands.Context, embed, view=None):
     except discord.DiscordException:
         pass
     try:
-        await _prefix_reply(ctx, embed=rnk_warning(
+        await ctx.send(embed=rnk_warning(
             "Couldn't DM you",
             "Your DMs are closed — open them and run the command again.",
             user=ctx.author), delete_after=10)
@@ -1767,30 +1767,32 @@ async def icon_logchannel(interaction: discord.Interaction, channel: discord.Tex
             user=interaction.user), ephemeral=True)
 
 
+def build_help_embed(user):
+    """One short cheat-sheet, used by both `/icon help` and `,help`.
+    Five fields — icons first, everything else merged down."""
+    return rnk_info(
+        "🪄 — how to use it",
+        "Rotates your server icon, links two servers, and DMs new members. "
+        "Only the bot owner and the server owner can use 🪄.",
+        user=user,
+        fields=[("Icons", "`/icon add` — upload an image (PNG/JPG/GIF, max 10 MB)\n"
+                 "Add at least 2, then `/icon start 30` — rotates every 30 minutes\n"
+                 "`/icon interval 15` • `/icon mode random` • `/icon stop` • `/icon status`\n"
+                 "Animated GIF icons need Boost Level 1.", False),
+                ("Network", "`/network link <invite link>` links two servers\n"
+                 "`/network announce <message>` posts in both", False),
+                ("Welcome DMs", "`/dmsetup` — pick roles, templates, timeout\n"
+                 "`/welcome dm set <message>` then `/welcome dm enable`", False),
+                ("Mass DMs", "`/dmall <message>` or `/dmrole @role <message>`\n"
+                 "Confirm first — the other owner approves in DM (Elijah bypasses)", False),
+                ("Logs", "`/logwebhook status` — logs go through 🪄's own webhook\n"
+                 "Set a log channel with `/icon logchannel #channel`", False)])
+
+
 @icon.command(name="help", description="How to use 🪄")
 @_slash_authorized()
 async def icon_help(interaction: discord.Interaction):
-    await interaction.response.send_message(embed=rnk_info(
-        "🪄 — how to use it",
-        "Rotates your server icon, links two servers, and DMs new members.",
-        user=interaction.user,
-        fields=[("Icons", "`/icon add` — upload an image (PNG/JPG/GIF, max 10 MB)\n"
-                 "Add at least 2, then `/icon start 30` — rotates every 30 minutes", False),
-                ("Change it live", "`/icon interval 15` or `/icon mode random`\n"
-                 "`/icon stop` to pause, `/icon status` to check", False),
-                ("Network", "`/network link <invite link or server ID>` links two servers\n"
-                 "`/network announce <message>` posts in both", False),
-                ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
-                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
-                 "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM (Elijah bypasses the second approval), batches of 10, 60s apart\n"
-                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval (Elijah bypasses it)", False),
-                ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
-                 "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
-                ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
-                 "(min 5 — Discord rate-limits server edits).\n"
-                 "Only the bot owner and the server owner can use 🪄. "
-                 "Animated GIF icons need Boost Level 1.", False)]), ephemeral=True)
+    await interaction.response.send_message(embed=build_help_embed(interaction.user), ephemeral=True)
 
 
 tree.add_command(icon)
@@ -2928,13 +2930,13 @@ def _dm_config_lines(guild, state) -> list:
     lines = [
         f"Paused: {'yes' if dm.get('paused') else 'no'}",
         f"Eligible roles ({len(roles)}): " + (", ".join(roles) if roles else "none set"),
-        f"Required roles (all needed): " + (", ".join(required) if required else "none — any eligible role triggers"),
-        f"Template requirements: " + ("; ".join(tpl_req) if tpl_req else "none — every template applies to anyone who gets it"),
-        f"Priority: first listed = highest priority",
+        f"Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
+        f"Template needs: " + ("; ".join(tpl_req) if tpl_req else "none"),
+        f"Priority: first listed = highest",
         f"Timeout: {dm.get('pending_timeout_hours')}h",
         f"Log channel: <#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "Log channel: not set (falls back to icon log channel)",
         f"Log webhook: {describe_log_webhook(state, dm.get('log_channel_id') or state.get('log_channel_id'))}",
-        f"Admin role: <@&{dm.get('admin_role_id')}> (set, but it no longer grants command access)" if dm.get("admin_role_id") else "Admin role: not set (only the bot owner + server owner can use 🪄)",
+        f"Admin role: <@&{dm.get('admin_role_id')}> (set — no access on its own)" if dm.get("admin_role_id") else "Admin role: not set",
         f"Shared roles (network): {'on' if dm.get('shared_roles') else 'off'}",
         f"Footer: {dm.get('custom_footer') or 'default'}",
         f"Default template: {default_tpl[:200]}",
@@ -2992,6 +2994,11 @@ class _TemplateModal(discord.ui.Modal):
         super().__init__(title="Set DM template", timeout=300)
         self._on_submit = on_submit
         self.guild = guild
+        self.required_input = discord.ui.TextInput(
+            label="Required roles (optional)",
+            placeholder="e.g. 18+, female — 'none' to clear, empty = keep",
+            required=False)
+        self.add_item(self.required_input)
         self.role_input = discord.ui.TextInput(label="Role name, or 'default'",
                                                placeholder="default", required=True)
         self.msg_input = discord.ui.TextInput(label="Message",
@@ -3011,7 +3018,8 @@ class _TemplateModal(discord.ui.Modal):
                 pass
             return
         await self._on_submit(_DMInteractionProxy(interaction, guild),
-                              self.role_input.value, self.msg_input.value)
+                              self.role_input.value, self.msg_input.value,
+                              self.required_input.value)
 
 
 class _AuthorizedView(discord.ui.View):
@@ -3152,8 +3160,8 @@ class DmSetupView(_AuthorizedView):
             ( _role_names_map(guild).get(int((dm.get("eligible_roles") or [0])[0]), "") if dm.get("eligible_roles") else ""),
             datetime.now(timezone.utc))
         embed = rnk_info("DM setup — preview",
-                         "This is what a new member would get (sample user = you):\n" + sample +
-                         "\n\n" + "\n".join(_dm_config_lines(guild, state)),
+                         "Sample DM (you as the member):\n" + sample +
+                         "\n\n" + "\n".join(_dm_summary_lines(guild, state)),
                          user=interaction.user)
         await interaction.response.send_message(embed=embed, view=DmConfirmView(guild), ephemeral=True)
 
@@ -3210,10 +3218,10 @@ class DmRolesStepView(_AuthorizedView):
         lines = [
             "Eligible: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
             "Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
-            "Priority: first listed = highest (use Priority order to reorder).",
+            "Priority: first listed = highest.",
         ]
         if roles:
-            lines.append("Remove: tick roles in the 'Remove roles' dropdown, or tap 'Clear all eligible'.")
+            lines.append("Remove: tick roles above, or tap 'Clear all eligible'.")
         return rnk_status("DM setup — 1) Roles", "\n".join(lines), user=user)
 
     async def _back(self, interaction: discord.Interaction):
@@ -3272,17 +3280,6 @@ class DmRolesStepView(_AuthorizedView):
             "Priority order", "Roles in priority order, comma-separated",
             placeholder="Role A, Role B, Role C", default=current, paragraph=True, on_submit=submit, guild=self._guild(interaction)))
 
-    @discord.ui.button(label="Clear required roles", style=discord.ButtonStyle.secondary)
-    async def clear_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(self._guild_id(interaction))
-        dm_state(state)["required_roles"] = []
-        save_state(self._guild_id(interaction), state)
-        await send_log(self._guild(interaction), state, "Required roles cleared",
-                       "Required-roles gate cleared — any eligible role triggers.",
-                       actor=interaction.user,
-                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-        await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
-
     @discord.ui.button(label="Clear all eligible", style=discord.ButtonStyle.danger)
     async def clear_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         state = load_state(self._guild_id(interaction))
@@ -3328,7 +3325,7 @@ class DmMessageStepView(_AuthorizedView):
             f"Footer: {dm.get('custom_footer') or 'default'}",
         ]
         if req_lines:
-            lines.append("Template requirements: " + "; ".join(req_lines))
+            lines.append("Needs: " + "; ".join(req_lines))
         return rnk_status("DM setup — 2) Message", "\n".join(lines), user=user)
 
     async def _back(self, interaction: discord.Interaction):
@@ -3337,7 +3334,7 @@ class DmMessageStepView(_AuthorizedView):
 
     @discord.ui.button(label="Template", style=discord.ButtonStyle.secondary)
     async def template_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async def submit(it, role_text, message):
+        async def submit(it, role_text, message, required_text=""):
             st = load_state(it.guild_id)
             d = dm_state(st)
             cleaned, had_ping = sanitize_dm_text(message)
@@ -3348,6 +3345,7 @@ class DmMessageStepView(_AuthorizedView):
                 return
             names = _role_names_map(it.guild)
             if role_text.strip().lower() == "default":
+                key = "default"
                 set_template_text(d, "default", cleaned)
                 st["welcome_dm_message"] = cleaned
             else:
@@ -3355,7 +3353,19 @@ class DmMessageStepView(_AuthorizedView):
                 if not match:
                     await it.response.send_message(embed=rnk_error("Role not found", f"No role called '{role_text}'. Use 'default' or an exact role name.", user=it.user), ephemeral=True)
                     return
-                set_template_text(d, str(match[0]), cleaned)
+                key = str(match[0])
+                set_template_text(d, key, cleaned)
+            req_text = (required_text or "").strip()
+            if req_text.lower() == "none":
+                set_template_required_roles(d, key, [])
+            elif req_text:
+                by_name = {n.lower(): rid for rid, n in names.items()}
+                wanted = [w.strip() for w in req_text.split(",") if w.strip()]
+                missing = [w for w in wanted if w.lower() not in by_name]
+                if missing:
+                    await it.response.send_message(embed=rnk_error("Role not found", f"No role called '{missing[0]}'.", user=it.user), ephemeral=True)
+                    return
+                set_template_required_roles(d, key, [by_name[w.lower()] for w in wanted])
             save_state(it.guild_id, st)
             warn = " (@everyone/@here became plain text.)" if had_ping else ""
             await send_log(it.guild, st, "Template saved",
@@ -3364,11 +3374,6 @@ class DmMessageStepView(_AuthorizedView):
             await it.response.send_message(embed=rnk_success("Template saved", f"Template for **{role_text}** saved.{warn}", user=it.user), ephemeral=True)
 
         await interaction.response.send_modal(_TemplateModal(submit, guild=self._guild(interaction)))
-
-    @discord.ui.button(label="Template required roles", style=discord.ButtonStyle.secondary)
-    async def template_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        view = DmTemplateRequiredView(self._guild(interaction))
-        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="Footer", style=discord.ButtonStyle.secondary)
     async def footer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3385,86 +3390,6 @@ class DmMessageStepView(_AuthorizedView):
         await interaction.response.send_modal(_TextModal(
             "DM footer", "Custom footer for role-gated DMs (empty = default)",
             placeholder="e.g. 🪄 • {server}", paragraph=True, on_submit=submit, guild=self._guild(interaction)))
-
-    @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
-    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._back(interaction)
-
-
-class DmTemplateRequiredView(_AuthorizedView):
-    """Template required roles, reached from step 2) Message: pick
-    which template, then pick the roles a member must ALL have for
-    that template to apply (up to 5). Empty = that template applies
-    to anyone who gets it, as before."""
-    def __init__(self, guild, template_key="default"):
-        super().__init__(timeout=300)
-        self.guild = guild
-        self.template_key = str(template_key)
-        state = load_state(guild.id)
-        dm = dm_state(state)
-        names = _role_names_map(guild)
-        eligible = [int(r) for r in (dm.get("eligible_roles") or [])]
-        options = [discord.SelectOption(label="Default template", value="default",
-                                        description="The template used when no role template applies")]
-        for rid in eligible:
-            options.append(discord.SelectOption(
-                label=names.get(rid, f"Role {rid}")[:100], value=str(rid),
-                description="Template for this role"))
-        tpl_select = discord.ui.Select(placeholder="Which template?", options=options,
-                                       min_values=1, max_values=1)
-        tpl_select.callback = self._on_pick_template
-        self.add_item(tpl_select)
-        current = get_template_required_roles(dm, self.template_key)
-        get_role = getattr(guild, "get_role", None)
-        defaults = [get_role(int(r)) for r in current] if get_role else []
-        defaults = [r for r in defaults if r is not None]
-        req_select = discord.ui.RoleSelect(
-            placeholder="Required roles for this template — member needs ALL of them (up to 5)",
-            min_values=0, max_values=5, default_values=defaults or None)
-        req_select.callback = self._on_pick_required
-        self.add_item(req_select)
-
-    def _step_embed(self, user):
-        state = load_state(self.guild.id)
-        dm = dm_state(state)
-        names = _role_names_map(self.guild)
-        label = "default" if self.template_key == "default" else names.get(int(self.template_key), self.template_key)
-        text = template_text((dm.get("templates") or {}).get(self.template_key))
-        required = get_template_required_roles(dm, self.template_key)
-        return rnk_status("DM setup — template required roles", "\n".join([
-            f"Template: {label}",
-            f"Text: {(text or '(no text set yet — the default message is used)')[:200]}",
-            "Needs all of: " + (", ".join(f"<@&{r}>" for r in required) if required else "none — applies to anyone who gets it"),
-            "Pick roles above to change it (empty pick clears it).",
-        ]), user=user)
-
-    async def _on_pick_template(self, interaction: discord.Interaction):
-        values = (interaction.data or {}).get("values") or []
-        view = DmTemplateRequiredView(self._guild(interaction),
-                                      template_key=values[0] if values else "default")
-        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
-
-    async def _on_pick_required(self, interaction: discord.Interaction):
-        state = load_state(self._guild_id(interaction))
-        dm = dm_state(state)
-        values = (interaction.data or {}).get("values") or []
-        set_template_required_roles(dm, self.template_key, [int(v) for v in values])
-        save_state(self._guild_id(interaction), state)
-        names = _role_names_map(self._guild(interaction))
-        label = "default" if self.template_key == "default" else names.get(int(self.template_key), self.template_key)
-        await send_log(self._guild(interaction), state, "Template requirements updated",
-                       f"The **{label}** template now needs ALL of: "
-                       + ", ".join(f"<@&{v}>" for v in values) + "."
-                       if values else f"The **{label}** template has no required roles now.",
-                       actor=interaction.user,
-                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-        view = DmTemplateRequiredView(self._guild(interaction),
-                                      template_key=self.template_key)
-        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
-
-    async def _back(self, interaction: discord.Interaction):
-        view = DmMessageStepView(self.guild)
-        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3581,13 +3506,13 @@ class DmConfirmView(_AuthorizedView):
                        "Role-gated welcome DMs are on.", actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=rnk_success(
-            "DM system live", "Role-gated welcome DMs are on. New members go into the pending queue until they get an eligible role.",
+            "DM system live", "Role-gated DMs are on.",
             user=interaction.user), view=None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.edit_message(embed=rnk_info(
-            "Setup cancelled", "Nothing was turned on. Your saved roles/templates are kept — run /dmsetup again to change them.",
+            "Setup cancelled", "Nothing turned on. Your settings are kept.",
             user=interaction.user), view=None)
 
 
@@ -4715,12 +4640,12 @@ def build_approval_embed(kind: str, guild_name: str, initiator_id: int, payload:
                 f"**Message:** {payload.get('message')}\n\n"
                 f"Targeting {'role <@&' + str(role) + '>' if role else 'all non-bot members'} • "
                 f"Batches: **{len(batches)}** × {batch} • Delay between batches: **{delay}s** • Estimated time: **{est}**\n\n"
-                "Tap **Approve** to let it send, or **Deny** to stop it. "
+                "Approve to send, Deny to stop. "
                 f"This request expires in {APPROVAL_TIMEOUT_MINUTES} minutes.")
         return rnk_embed("Approval needed — mass DM", desc, INVISIBLE, footer=f"🪄 • {guild_name}")
     desc = (f"<@{int(initiator_id)}> wants to post this announcement in **{guild_name}** and its partner server — it mentions @everyone/@here.\n\n"
             f"**Message:** {payload.get('message')}\n\n"
-            "Tap **Approve** to let it post, or **Deny** to stop it. "
+            "Approve to post, Deny to stop. "
             f"This request expires in {APPROVAL_TIMEOUT_MINUTES} minutes.")
     return rnk_embed("Approval needed — announcement", desc, INVISIBLE, footer=f"🪄 • {guild_name}")
 
@@ -5064,15 +4989,14 @@ async def _start_dmall_flow(interaction_or_ctx, guild, author, message, role, ba
     est = f"~{int(est_seconds // 60)}m {int(est_seconds % 60)}s" if est_seconds >= 60 else f"~{int(est_seconds)}s"
     warn = " (@everyone/@here became plain text.)" if had_ping else ""
     other = other_approver_id(guild, author.id)
-    approval_note = (f"\n\nTwo-person approval: after you confirm, <@{other}> gets a DM to approve this — "
-                     f"nothing sends until they do (they have {APPROVAL_TIMEOUT_MINUTES} minutes)."
+    approval_note = (f"\n\nAfter you confirm, <@{other}> must approve in DM ({APPROVAL_TIMEOUT_MINUTES} min) — nothing sends until then."
                      if other is not None else "")
     embed = rnk_warning(
         "Confirm broadcast — nothing sent yet",
         f"**Message:** {cleaned}{warn}\n\n"
         f"Targeting **{len(targets)}** members"
         f" ({'role ' + role.mention if role else 'all non-bot members'}). "
-        f"Bots skipped: {skipped['bots']}. Members with closed DMs will be skipped and counted as failed.\n"
+        f"Bots skipped. Closed DMs count as failed.\n"
         f"Batches: **{len(batches)}** × {batch} • Delay between batches: **{delay}s** • Estimated time: **{est}**\n\n"
         + BROADCAST_WARNING + approval_note,
         user=author)
@@ -5416,27 +5340,7 @@ async def help_prefix(ctx: commands.Context):
     """`,help` — the prefix version of `/icon help`. There was no prefix
     help command before, so `,help` fell through to the generic error
     handler. This lists the same cheat-sheet as the slash version."""
-    await _prefix_reply(ctx, embed=rnk_info(
-        "🪄 — how to use it",
-        "Rotates your server icon, links two servers, and DMs new members.",
-        user=ctx.author,
-        fields=[("Icons", "`/icon add` — upload an image (PNG/JPG/GIF, max 10 MB)\n"
-                 "Add at least 2, then `/icon start 30` — rotates every 30 minutes", False),
-                ("Change it live", "`/icon interval 15` or `/icon mode random`\n"
-                 "`/icon stop` to pause, `/icon status` to check", False),
-                ("Network", "`/network link <invite link or server ID>` links two servers\n"
-                 "`/network announce <message>` posts in both", False),
-                ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
-                ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
-                 "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM (Elijah bypasses the second approval), batches of 10, 60s apart\n"
-                 "`/dmrole @role <message>` — DM everyone with that role, same confirm + approval (Elijah bypasses it)", False),
-                ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
-                 "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
-                ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
-                 "(min 5 — Discord rate-limits server edits).\n"
-                 "Only the bot owner and the server owner can use 🪄. "
-                 "Animated GIF icons need Boost Level 1.", False)]))
+    await _prefix_reply(ctx, build_help_embed(ctx.author))
 
 
 @client.event

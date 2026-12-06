@@ -1002,13 +1002,13 @@ def test_dm_config_lines_shows_required_roles():
     guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
     state = _state_with_dm(eligible_roles=[20], required_roles=[10, 20])
     lines = bot._dm_config_lines(guild, state)
-    req = [l for l in lines if l.startswith("Required roles")]
+    req = [l for l in lines if l.startswith("Need all of:")]
     assert len(req) == 1
     assert "Verified" in req[0] and "Day Ones" in req[0]
     state2 = _state_with_dm(eligible_roles=[20])
     lines2 = bot._dm_config_lines(guild, state2)
-    req2 = [l for l in lines2 if l.startswith("Required roles")]
-    assert req2 == ["Required roles (all needed): none — any eligible role triggers"]
+    req2 = [l for l in lines2 if l.startswith("Need all of:")]
+    assert req2 == ["Need all of: none — any one role triggers"]
 
 
 def test_pending_queue_add_and_expire_72h_default():
@@ -1476,7 +1476,7 @@ def test_dm_roles_step_view_has_both_role_selects():
     assert any("Eligible roles" in p for p in placeholders)
     assert any("Required roles" in p for p in placeholders)
     buttons = [p for t, p in labels if t == "Button"]
-    assert buttons == ["Priority order", "Clear required roles", "Clear all eligible", "← Back"], buttons
+    assert buttons == ["Priority order", "Clear all eligible", "← Back"], buttons
 
 
 def test_dm_message_step_view_buttons():
@@ -1484,8 +1484,8 @@ def test_dm_message_step_view_buttons():
     guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10, roles=[])
     view = bot.DmMessageStepView(guild)
     labels = _view_labels(view)
-    assert labels == [("Button", "Template"), ("Button", "Template required roles"),
-                      ("Button", "Footer"), ("Button", "← Back")], labels
+    assert labels == [("Button", "Template"), ("Button", "Footer"),
+                      ("Button", "← Back")], labels
 
 
 def test_dm_settings_step_view_controls():
@@ -2166,7 +2166,7 @@ def test_dmrole_flow_confirm_shows_role_count_and_approval_note(tmp_path, monkey
     assert "<@&10>" in embed.description
     assert "**2** members" in embed.description
     assert "Batches: **1** × 10" in embed.description
-    assert "Two-person approval" in embed.description
+    assert "must approve in DM" in embed.description
     assert f"<@{OWNER}>" in embed.description
     assert isinstance(view, bot.BroadcastConfirmView)
     assert view.role.id == 10
@@ -2222,3 +2222,192 @@ def test_dmrole_approval_deny_cancels_and_approve_keeps_role():
     out = bot.approved_action_payload(approved)
     assert out["role_id"] == 10
     assert out["targets"] == [1, 4]
+
+
+# ------------------------------------------------- private prefix replies --
+# "," replies go to the invoker by DM, never to the channel.
+
+class _FakeCtxMessage:
+    def __init__(self):
+        self.deleted = False
+
+    async def delete(self):
+        self.deleted = True
+
+
+class _FakeCtxAuthor:
+    def __init__(self, uid, dms_open=True):
+        self.id = uid
+        self.dms_open = dms_open
+        self.sent = []
+
+    async def send(self, *args, **kwargs):
+        if not self.dms_open:
+            import discord
+            raise discord.DiscordException("DMs closed")
+        self.sent.append((args, kwargs))
+
+
+class _FakeCtx:
+    def __init__(self, author, guild=None):
+        self.author = author
+        self.guild = guild
+        self.message = _FakeCtxMessage()
+        self.sent = []
+
+    async def send(self, *args, **kwargs):
+        self.sent.append((args, kwargs))
+
+
+def test_prefix_reply_goes_by_dm_not_channel():
+    import asyncio
+    import discord
+    author = _FakeCtxAuthor(OWNER)
+    ctx = _FakeCtx(author)
+    result = asyncio.run(bot._prefix_reply(
+        ctx, discord.Embed(title="Saved", description="Done.")))
+    assert result == "dm"
+    assert len(author.sent) == 1
+    assert ctx.sent == []
+
+
+def test_prefix_reply_deletes_trigger_message():
+    import asyncio
+    import discord
+    author = _FakeCtxAuthor(OWNER)
+    ctx = _FakeCtx(author)
+    asyncio.run(bot._prefix_reply(
+        ctx, discord.Embed(title="Saved", description="Done.")))
+    assert ctx.message.deleted is True
+
+
+def test_prefix_reply_view_goes_by_dm():
+    import asyncio
+    import discord
+    import types
+    author = _FakeCtxAuthor(OWNER)
+    ctx = _FakeCtx(author)
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi",
+                                  member_count=10, roles=[])
+    view = bot.DmSetupView(guild)
+    asyncio.run(bot._prefix_reply(
+        ctx, discord.Embed(title="DM setup"), view=view))
+    assert len(author.sent) == 1
+    _, kwargs = author.sent[0]
+    assert kwargs.get("view") is view
+    assert ctx.sent == []
+
+
+def test_prefix_reply_closed_dms_falls_back_to_auto_delete_channel_reply():
+    import asyncio
+    import discord
+    author = _FakeCtxAuthor(OWNER, dms_open=False)
+    ctx = _FakeCtx(author)
+    result = asyncio.run(bot._prefix_reply(
+        ctx, discord.Embed(title="Saved", description="Done.")))
+    assert result == "channel"
+    assert author.sent == []
+    assert len(ctx.sent) == 1
+    _, kwargs = ctx.sent[0]
+    assert kwargs.get("delete_after") == 10
+    assert "DMs are closed" in kwargs["embed"].description
+
+
+def test_prefix_denial_posts_nothing_in_channel():
+    import asyncio
+    import discord
+    from discord.ext import commands
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    ctx.guild = None
+    ctx.invoked_with = "dmsetup"
+    asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
+    assert ctx.sent == []
+    assert len(author.sent) == 1
+    _, kwargs = author.sent[0]
+    assert "Not allowed" in kwargs["embed"].title
+    assert ctx.message.deleted is True
+
+
+def test_prefix_denial_closed_dms_stays_silent():
+    import asyncio
+    from discord.ext import commands
+    author = _FakeCtxAuthor(555, dms_open=False)
+    ctx = _FakeCtx(author)
+    ctx.guild = None
+    ctx.invoked_with = "dmsetup"
+    asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
+    assert ctx.sent == []
+    assert author.sent == []
+
+
+def test_prefix_unknown_command_goes_by_dm():
+    import asyncio
+    from discord.ext import commands
+    author = _FakeCtxAuthor(OWNER)
+    ctx = _FakeCtx(author)
+    ctx.guild = None
+    ctx.invoked_with = "nope"
+    asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("nope")))
+    assert ctx.sent == []
+    assert len(author.sent) == 1
+    _, kwargs = author.sent[0]
+    assert "Unknown command" in kwargs["embed"].title
+
+
+# ------------------------------------------------------- shorter wording ---
+
+def test_help_embed_is_short():
+    user = _fake_user(OWNER)
+    embed = bot.build_help_embed(user)
+    assert embed.title == "🪄 — how to use it"
+    assert len(embed.fields) == 5
+    names = [f.name for f in embed.fields]
+    assert names == ["Icons", "Network", "Welcome DMs", "Mass DMs", "Logs"]
+    assert "Only the bot owner and the server owner can use 🪄." in embed.description
+
+
+def test_template_modal_has_required_roles_field():
+    async def submit(it, role_text, message, required_text=""):
+        pass
+    modal = bot._TemplateModal(submit)
+    labels = [c.label for c in modal.children]
+    assert "Required roles (optional)" in labels
+
+
+def test_dmsetup_preview_uses_short_summary_not_full_config():
+    # The preview step shows the short summary lines, not the full
+    # line-by-line config dump.
+    import inspect
+    src = inspect.getsource(bot.DmSetupView.preview_btn)
+    assert "_dm_summary_lines" in src
+    assert "_dm_config_lines" not in src
+
+
+def test_dm_interaction_proxy_exposes_stored_guild():
+    it = _fake_interaction(OWNER, 111)
+    proxy = bot._DMInteractionProxy(it, _fake_guild(111))
+    assert proxy.guild_id == 999
+    assert proxy.guild.owner_id == 111
+    assert proxy.user.id == OWNER
+    proxy_no_guild = bot._DMInteractionProxy(it, None)
+    assert proxy_no_guild.guild is None
+    assert proxy_no_guild.guild_id is None
+
+
+def test_authorized_view_uses_stored_guild_for_dm_interactions():
+    import asyncio
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi",
+                                  member_count=10, roles=[])
+    view = bot.DmSetupView(guild)
+    # Interaction from a DM: no guild on it, but the view remembers the
+    # server — the server owner must still pass the check.
+    it = _fake_interaction(111, 111)
+    it.guild = None
+    assert view._guild(it) is guild
+    assert view._guild_id(it) == 999
+    assert asyncio.run(view.interaction_check(it)) is True
+    it_stranger = _fake_interaction(555, 111)
+    it_stranger.guild = None
+    assert asyncio.run(view.interaction_check(it_stranger)) is False
