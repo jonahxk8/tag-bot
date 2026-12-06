@@ -626,16 +626,28 @@ def test_sanitize_dm_text_strips_pings():
     assert had is True
 
 
-def test_default_dm_footer_exact():
-    footer = bot.default_dm_footer("Fugazi")
-    assert footer == "You're receiving this because you joined Fugazi and selected a role."
-
-
 def test_build_welcome_dm_embed_role_footer():
+    # Title still names the role; the "you're receiving this because..."
+    # footer line is gone — role-gated DMs use the network footer instead.
     embed = bot.build_welcome_dm_embed("Fugazi", "hi <@1>", None, role_name="Day Ones")
     assert embed.colour.value == 0x2B2D31
-    assert "Day Ones" in embed.title
-    assert embed.footer.text == "You're receiving this because you joined Fugazi and selected a role."
+    assert embed.title == "Welcome to Fugazi — Day Ones"
+    assert "receiving this because" not in embed.footer.text
+    assert embed.footer.text == "rnk • Fugazi"
+
+
+def test_build_welcome_dm_embed_role_footer_with_partner():
+    embed = bot.build_welcome_dm_embed("Fugazi", "hi <@1>", "/room", role_name="female")
+    assert embed.title == "Welcome to Fugazi — female"
+    assert "receiving this because" not in embed.footer.text
+    assert embed.footer.text == "rnk • Fugazi × /room"
+
+
+def test_build_welcome_dm_embed_role_custom_footer_kept():
+    embed = bot.build_welcome_dm_embed("Fugazi", "hi <@1>", None, role_name="Day Ones",
+                                       footer="my custom footer")
+    assert embed.title == "Welcome to Fugazi — Day Ones"
+    assert embed.footer.text == "my custom footer"
 
 
 def test_build_welcome_dm_embed_custom_network_name_footer():

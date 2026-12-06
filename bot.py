@@ -348,11 +348,6 @@ def sanitize_dm_text(text: str) -> tuple[str, bool]:
     return cleaned, cleaned != str(text)
 
 
-def default_dm_footer(server_name: str) -> str:
-    """Footer for role-gated DMs."""
-    return f"You're receiving this because you joined {server_name} and selected a role."
-
-
 def select_dm_template(dm: dict, member_role_ids, role_names: dict = None):
     """Pick the template for a member. member_role_ids: iterable of
     role IDs the member has. role_names: {role_id: name} for display.
@@ -686,7 +681,7 @@ def default_dm_state() -> dict:
         "pending_timeout_hours": DM_DEFAULT_TIMEOUT_HOURS,
         "log_channel_id": None,       # None = fall back to top-level log_channel_id
         "admin_role_id": None,        # None = unset; no longer grants access on its own
-        "custom_footer": None,        # None = default_dm_footer(server)
+        "custom_footer": None,        # None = no custom footer (network footer is used)
         "shared_roles": False,        # /network sharedroles on/off (default off)
         "sent": {},                   # str(user_id) -> {"at": ISO, "role_id": int|None}
         "pending": {},                # str(user_id) -> {"at": ISO, "joined_at": ISO|None}
@@ -901,17 +896,16 @@ def build_announce_embed(network_name: str, message: str, from_server: str) -> d
 def build_welcome_dm_embed(server_name: str, rendered_text: str, partner_name,
                            server_icon_url: str = None, role_name: str = None,
                            footer: str = None, network_name: str = None) -> discord.Embed:
-    """The join DM, as an embed: 'Welcome to {server}' title, the
-    rendered message as description, server icon as thumbnail.
+    """The join DM, as an embed: 'Welcome to {server}' title (with
+    ' — {role}' appended for role-gated DMs), the rendered message
+    as description, server icon as thumbnail.
     Invisible colour (#2B2D31) like every other embed.
-    For role-gated DMs pass role_name and (optionally) footer: the
-    footer then defaults to "You're receiving this because you
-    joined {server} and selected a role."
-    Without role_name the footer uses the custom network name when
-    one is set (network_name param), otherwise "rnk • {server}
-    [× {partner}]" — for the legacy /welcome dm flow."""
-    if footer is None and role_name:
-        footer = default_dm_footer(server_name)
+    For role-gated DMs pass role_name and (optionally) footer: an
+    explicit footer is a custom footer set via /dmfooter. With no
+    custom footer, the footer is the network footer — the custom
+    network name when one is set (network_name param), otherwise
+    "rnk • {server} [× {partner}]". There is no 'you're receiving
+    this because...' explanation line."""
     if footer is None:
         if network_name:
             footer = f"rnk • {network_name}"
@@ -2281,7 +2275,7 @@ class DmSetupView(_AuthorizedView):
 
         await interaction.response.send_modal(_TextModal(
             "DM footer", "Custom footer for role-gated DMs (empty = default)",
-            placeholder="You're receiving this because you joined {server}...", paragraph=True, on_submit=submit))
+            placeholder="e.g. rnk • {server}", paragraph=True, on_submit=submit))
 
     @discord.ui.button(label="Set network name", style=discord.ButtonStyle.secondary)
     async def network_name_btn(self, interaction: discord.Interaction, button: discord.ui.Button):

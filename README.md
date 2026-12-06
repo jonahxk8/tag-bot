@@ -146,7 +146,7 @@ There's also a **"Set network name"** button in the same setup flow.
 
 **Placeholders:** `{user}` `{name}` `{server}` `{members}` `{memberCount}` `{role}` `{joinedAt}` `{partner}` — plus the old `{name}`/`{members}`/`{partner}` still work.
 
-**DM footer:** `You're receiving this because you joined {server} and selected a role.` — or your custom footer via `/dmfooter <text>`.
+**DM footer:** `rnk • {server}` (or `rnk • {server} × {partner}` when linked, or `rnk • {network name}` if one is set) — or your custom footer via `/dmfooter <text>`. There is no "you're receiving this because..." line.
 
 **Quick commands** (slash + `,` prefix — all of them need the bot owner or the server owner):
 
