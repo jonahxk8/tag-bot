@@ -93,7 +93,7 @@ Link two servers so they act as one network: post an announcement in both at onc
 2. **Make an invite link to the other server** (in /room: tap the server name → **Invite** — or just copy any `discord.gg/...` invite link for it). A server ID works too as a fallback (Developer Mode ON: Discord Settings → Advanced → Developer Mode. Then Server Settings → tap the server name → **Copy Server ID**).
 3. **In Fugazi**, run `/network link https://discord.gg/room` (paste the invite link — `discord.gg/room`, `discord.com/invite/room`, or just the code `room` all work). That's it — the link works both ways.
 4. **In each server**, run `/network channel #announcements` to pick where network posts land. If you skip this, partner posts go to that server's system channel, or the first channel the bot can send in.
-5. Set the network name: `/network name Fugazi × /room` — or use the **"Set network name" button in `/dmsetup`** (same setting, wherever you find it first). `/network name clear` resets to the default (`Fugazi × /room` — the two server names joined). The custom name is used everywhere: the `/network status` title, the announce embed title/footer, and the join-DM footer when linked (e.g. `rnk • Fugazi × /room`).
+5. Set the network name: `/network name Fugazi × /room` — or use the **"Network name" button in `/dmsetup` step 3** (same setting, wherever you find it first). `/network name clear` resets to the default (`Fugazi × /room` — the two server names joined). The custom name is used everywhere: the `/network status` title, the announce embed title/footer, and the join-DM footer when linked (e.g. `rnk • Fugazi × /room`).
 6. Check it with `/network status` in either server.
 
 ### Use it
@@ -129,16 +129,11 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 
 **The idea:** a new member only gets a welcome DM when they pick (gain) one of your chosen roles. Until then they sit in a pending queue (default **72 hours**, then the entry expires).
 
-**Setup in 2 minutes — run `/dmsetup` (or `,dmsetup`):**
-1. **Pick roles** — multi-select dropdown, up to 25. These are the DM-eligible roles.
-1b. **Required roles** — multi-select dropdown, up to 5. A member must have **ALL** of these before the DM sends (AND logic, not any-one). Leave it empty and any eligible role triggers, as before. Use **"Clear required roles"** to remove the gate.
-2. **Priority** — first in the list = highest priority. If a member has several eligible roles, they get the highest-priority one's template.
-3. **Template** — write/edit a template per role, plus the default. Your existing `/welcome dm` message *is* the default template.
-4. **Timeout** — how long a pending entry lives (default 72h).
-5. **Log channel** — where "DMs closed" / role-deleted / expiry notes go.
-6. **Preview & confirm** — see the DM rendered for you, tap **Confirm — go live**.
-
-There's also a **"Set network name"** button in the same setup flow.
+**Setup in 2 minutes — run `/dmsetup` (or `,dmsetup`):** a short status (roles, message, timeout, sent/pending) plus 3 steps and confirm — every old option is still there, just grouped:
+1. **Roles** — one screen: pick the DM-eligible roles (multi-select, up to 25) **and** the required roles (second multi-select, up to 5 — a member must have **ALL** of these before the DM sends; leave it empty and any eligible role triggers, as before; **"Clear required roles"** removes the gate). **"Priority order"** is on this screen too — first in the list = highest priority, so if a member has several eligible roles they get the highest-priority one's template.
+2. **Message** — one screen: write/edit a template per role, plus the default (your existing `/welcome dm` message *is* the default template), and the DM footer.
+3. **Settings** — one screen: pending timeout (default 72h), log channel (where "DMs closed" / role-deleted / expiry notes go), and network name. The current values are already filled in, so skip this step if they look right.
+4. **Preview & confirm** — see the DM rendered for you, tap **Confirm — go live**.
 
 **Required roles — example:** set required roles to `@Verified` and `@Day Ones`. A member who only has `@Verified` stays pending — no DM. Once they also get `@Day Ones`, the DM sends. If they have both required roles but no eligible role, the required roles themselves trigger the DM (with the default template). If they also have an eligible role, that role's template wins by priority. You can also manage required roles without the setup flow: `/dmrequired add @Verified` and `/dmrequired add @Day Ones` (or `,dmrequired add @Verified`).
 
@@ -220,7 +215,7 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Bot owner + server owner |
 | `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network | Bot owner + server owner |
 | `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Bot owner + server owner |
-| `/dmsetup` | Role-gated DM setup flow (roles, required roles, priority, templates, timeout, log channel, network name, preview) | Bot owner + server owner |
+| `/dmsetup` | Role-gated DM setup flow — 3 steps + confirm (1 Roles, 2 Message, 3 Settings) | Bot owner + server owner |
 | `/dmroles add` / `remove` / `list` | Eligible roles | Bot owner + server owner |
 | `/dmrequired add` / `remove` / `list` | Required roles (member needs ALL of them) | Bot owner + server owner |
 | `/dmtemplate [@role] <message>` | Set a template | Bot owner + server owner |

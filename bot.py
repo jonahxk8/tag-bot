@@ -519,6 +519,132 @@ def broadcast_progress(broadcast: dict) -> dict:
             "batches_total": len(chunk_list(targets, broadcast.get("batch_size") or BROADCAST_DEFAULT_BATCH)) if total else 0}
 
 
+# ------------------------------------------- two-person approval --------
+# Dangerous actions (mass DMs, and any network announce that pings
+# @everyone/@here) need BOTH authorized people to agree: Elijah
+# (OWNER_ID) and the server owner. One of them starts it, the bot DMs
+# the other one, and nothing runs until the other one taps Approve.
+# If the same person is both (Elijah owns the server), the existing
+# confirm step alone is enough — there is no second person to ask.
+# An approval is a record in state (dm['pending_approvals']); the
+# action is only ever started from an 'approved' record, never from
+# the request itself, so a pending/denied/expired approval — including
+# one left over after a restart — can never run.
+
+APPROVAL_TIMEOUT_MINUTES = 10
+APPROVAL_TIMEOUT_SECONDS = APPROVAL_TIMEOUT_MINUTES * 60
+
+_PING_RE = re.compile(r"@everyone|@here", re.IGNORECASE)
+
+
+def other_approver_id(guild, initiator_id):
+    """The OTHER approver for a dangerous action, or None when there
+    is no second person: Elijah IS the server owner, or the initiator
+    isn't an approver at all. guild may be None -> None."""
+    if guild is None or initiator_id is None:
+        return None
+    owner_id = getattr(guild, "owner_id", None)
+    if owner_id is None:
+        return None
+    initiator = int(initiator_id)
+    if initiator == OWNER_ID:
+        return None if int(owner_id) == OWNER_ID else int(owner_id)
+    if initiator == int(owner_id):
+        return OWNER_ID
+    return None
+
+
+def needs_second_approval(guild, initiator_id) -> bool:
+    """True when a dangerous action needs the other approver's OK."""
+    return other_approver_id(guild, initiator_id) is not None
+
+
+def contains_ping(text) -> bool:
+    """True when text mentions @everyone or @here (any case)."""
+    return bool(_PING_RE.search(str(text or "")))
+
+
+def _approval_store(dm: dict) -> dict:
+    return dm.setdefault("pending_approvals", {})
+
+
+def create_approval(dm: dict, kind: str, initiator_id: int, approver_id: int,
+                    payload: dict, now: datetime = None) -> dict:
+    """Create a pending approval record. kind is 'dmall' or 'announce'.
+    The payload is everything needed to run the action later. Status
+    starts 'pending' and ends 'approved', 'denied', 'expired' or
+    'cancelled' (cancelled = the approval DM could never be delivered)."""
+    now = now or datetime.now(timezone.utc)
+    dm["approval_counter"] = int(dm.get("approval_counter") or 0) + 1
+    ap = {
+        "id": f"ap{dm['approval_counter']}",
+        "kind": kind,
+        "status": "pending",
+        "initiator_id": int(initiator_id),
+        "approver_id": int(approver_id),
+        "payload": payload,
+        "created_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=APPROVAL_TIMEOUT_MINUTES)).isoformat(),
+        "decided_at": None,
+    }
+    _approval_store(dm)[ap["id"]] = ap
+    return ap
+
+
+def approval_expired(approval: dict, now: datetime = None) -> bool:
+    """True when a pending approval is past its 10-minute window."""
+    if not approval or approval.get("status") != "pending":
+        return False
+    try:
+        expires = datetime.fromisoformat(str(approval.get("expires_at", "")))
+    except ValueError:
+        return True
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) >= expires
+
+
+def decide_approval(approval: dict, decision: str, now: datetime = None):
+    """Apply an Approve/Deny decision to a pending approval. Returns
+    the final status: 'approved', 'denied' or 'expired'. A decision on
+    an already-decided or expired approval changes nothing."""
+    if not approval or approval.get("status") != "pending":
+        return (approval or {}).get("status")
+    if approval_expired(approval, now):
+        approval["status"] = "expired"
+        approval["decided_at"] = (now or datetime.now(timezone.utc)).isoformat()
+        return "expired"
+    if decision not in ("approved", "denied"):
+        raise ValueError("decision must be 'approved' or 'denied'")
+    approval["status"] = decision
+    approval["decided_at"] = (now or datetime.now(timezone.utc)).isoformat()
+    return decision
+
+
+def approved_action_payload(approval: dict):
+    """The payload to run — ONLY when the approval is 'approved'.
+    Anything else returns None, so a pending/denied/expired/cancelled
+    approval can never execute its action."""
+    if approval and approval.get("status") == "approved":
+        return approval.get("payload")
+    return None
+
+
+def expire_pending_approvals(state: dict, now: datetime = None) -> list:
+    """Mark every stale pending approval in a guild's state 'expired'
+    (e.g. at startup, so a restart never silently runs one later).
+    Returns the expired approval IDs."""
+    now = now or datetime.now(timezone.utc)
+    dm = dm_state(state)
+    expired = []
+    for ap in (_approval_store(dm) or {}).values():
+        if ap.get("status") == "pending" and approval_expired(ap, now):
+            ap["status"] = "expired"
+            ap["decided_at"] = now.isoformat()
+            expired.append(ap["id"])
+    return expired
+
+
 def validate_welcome_message(message) -> str | None:
     """Check a custom welcome-DM message. Raises ValueError if it's
     empty or over the limit. Returns a warning string if it contains
@@ -688,6 +814,8 @@ def default_dm_state() -> dict:
         "events": [],                 # {"type": sent/failed/expired, "at": ISO, "user_id": int} (capped at 1000)
         "broadcasts": {},             # broadcast_id -> {message, role_id, batch_size, delay_seconds, targets, sent, failed, status, created_at}
         "broadcast_counter": 0,
+        "pending_approvals": {},      # approval_id -> {kind, status, initiator_id, approver_id, payload, created_at, expires_at, decided_at}
+        "approval_counter": 0,
     }
 
 
@@ -1232,7 +1360,7 @@ async def icon_help(interaction: discord.Interaction):
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
                  "Only the bot owner and the server owner can use rnk. "
@@ -2140,62 +2268,136 @@ class _AuthorizedView(discord.ui.View):
         return False
 
 
+def set_eligible_roles(dm: dict, chosen) -> list:
+    """Apply a role-picker pick to eligible_roles: keep the existing
+    priority order for roles already listed, append new ones, cap 25."""
+    chosen = [int(r) for r in chosen]
+    dm["eligible_roles"] = [r for r in dm.get("eligible_roles") or [] if r in chosen] + \
+        [r for r in chosen if r not in (dm.get("eligible_roles") or [])]
+    dm["eligible_roles"] = dm["eligible_roles"][:DM_MAX_ROLES]
+    return dm["eligible_roles"]
+
+
+def set_required_roles(dm: dict, chosen) -> list:
+    """Apply a role-picker pick to required_roles (AND gate), cap 5.
+    An empty pick clears the gate (back to any-eligible-role)."""
+    dm["required_roles"] = [int(r) for r in chosen][:DM_MAX_REQUIRED_ROLES]
+    return dm["required_roles"]
+
+
+def _dm_summary_lines(guild, state) -> list:
+    """Short /dmsetup status: a few lines, not the full config dump.
+    The full line-by-line config still lives in _dm_config_lines
+    (used by /dmconfig and the preview step)."""
+    dm = dm_state(state)
+    roles = [f"<@&{r}>" for r in dm.get("eligible_roles") or []]
+    required = [f"<@&{r}>" for r in dm.get("required_roles") or []]
+    templates = dm.get("templates") or {}
+    default_tpl = templates.get("default") or _default_dm_template(state, _partner_name(state))
+    log = f"<#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "not set"
+    return [
+        "Roles: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
+        "Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
+        f"Message: {default_tpl[:120]}",
+        f"Timeout: {dm.get('pending_timeout_hours')}h  •  Log: {log}  •  Network: {_network_name(state, guild.name)}",
+        f"Sent: {len(dm.get('sent') or {})}  •  Pending: {len(dm.get('pending') or {})}" +
+        ("  •  Paused" if dm.get("paused") else ""),
+    ]
+
+
 class DmSetupView(_AuthorizedView):
     """Interactive /dmsetup flow. 5-minute timeout, ephemeral replies.
-    Steps: (1) pick eligible roles, (1b) required roles (AND gate),
-    (2) priority, (3) templates, (4) timeout, (5) log channel,
-    (6) preview + confirm. Also includes a 'Set network name' step —
-    the network name is used in the network status title, announce
-    embeds, and the join-DM footer."""
+    Main menu with 3 steps + confirm — every feature from the old
+    9-control flow is still here, grouped so there's one screen per job:
+    1) Roles = eligible roles + required roles (AND gate) + priority;
+    2) Message = per-role + default templates + footer;
+    3) Settings = timeout + log channel + network name (defaults are
+    pre-filled, so most setups can skip this step entirely).
+    Then Preview & confirm, as before."""
     def __init__(self, guild):
         super().__init__(timeout=300)
         self.guild = guild
 
     def _summary_embed(self, user):
         state = load_state(self.guild.id)
-        return rnk_status("DM setup", "\n".join(_dm_config_lines(self.guild, state)), user=user)
+        return rnk_status("DM setup", "\n".join(_dm_summary_lines(self.guild, state)), user=user)
 
-    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="1) Pick DM-eligible roles (up to 25)",
+    @discord.ui.button(label="1) Roles", style=discord.ButtonStyle.secondary)
+    async def roles_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = DmRolesStepView(self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
+
+    @discord.ui.button(label="2) Message", style=discord.ButtonStyle.secondary)
+    async def message_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = DmMessageStepView(self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
+
+    @discord.ui.button(label="3) Settings", style=discord.ButtonStyle.secondary)
+    async def settings_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = DmSettingsStepView(self.guild)
+        await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
+
+    @discord.ui.button(label="Preview & confirm", style=discord.ButtonStyle.primary)
+    async def preview_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(interaction.guild_id)
+        dm = dm_state(state)
+        guild = interaction.guild
+        sample = render_dm_template(
+            (dm.get("templates") or {}).get("default") or _default_dm_template(state, _partner_name(state)),
+            interaction.user.mention, interaction.user.name, guild.name,
+            guild.member_count or 0, _partner_name(state),
+            ( _role_names_map(guild).get(int((dm.get("eligible_roles") or [0])[0]), "") if dm.get("eligible_roles") else ""),
+            datetime.now(timezone.utc))
+        embed = rnk_info("DM setup — preview",
+                         "This is what a new member would get (sample user = you):\n" + sample +
+                         "\n\n" + "\n".join(_dm_config_lines(guild, state)),
+                         user=interaction.user)
+        await interaction.response.send_message(embed=embed, view=DmConfirmView(guild), ephemeral=True)
+
+
+class DmRolesStepView(_AuthorizedView):
+    """Step 1: eligible roles + required roles on one screen.
+    Required roles are picked here too (second dropdown); a member
+    needs ALL of them before the DM sends. Empty = any eligible
+    role triggers, as before."""
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+
+    def _step_embed(self, user):
+        state = load_state(self.guild.id)
+        dm = dm_state(state)
+        names = _role_names_map(self.guild)
+        roles = [f"<@&{r}>" for r in dm.get("eligible_roles") or []]
+        required = [f"<@&{r}>" for r in dm.get("required_roles") or []]
+        return rnk_status("DM setup — 1) Roles", "\n".join([
+            "Eligible: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
+            "Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
+            "Priority: first listed = highest (use Priority order to reorder).",
+        ]), user=user)
+
+    async def _back(self, interaction: discord.Interaction):
+        view = DmSetupView(self.guild)
+        await interaction.response.edit_message(embed=view._summary_embed(interaction.user), view=view)
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Eligible roles — who gets a DM (up to 25)",
                        min_values=0, max_values=25)
     async def pick_roles(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
         state = load_state(interaction.guild_id)
-        dm = dm_state(state)
-        # Keep existing priority order for roles already listed, then append new ones.
-        chosen = [int(r.id) for r in select.values]
-        dm["eligible_roles"] = [r for r in dm.get("eligible_roles") or [] if r in chosen] + \
-            [r for r in chosen if r not in (dm.get("eligible_roles") or [])]
-        dm["eligible_roles"] = dm["eligible_roles"][:DM_MAX_ROLES]
+        set_eligible_roles(dm_state(state), [int(r.id) for r in select.values])
         save_state(interaction.guild_id, state)
-        await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
+        await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
-    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="1b) Required roles — member needs ALL of them (up to 5)",
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Required roles — member needs ALL of them (up to 5)",
                        min_values=0, max_values=5)
     async def pick_required_roles(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
         state = load_state(interaction.guild_id)
-        dm = dm_state(state)
         # Empty selection clears the gate (back to any-eligible-role).
-        dm["required_roles"] = [int(r.id) for r in select.values][:DM_MAX_REQUIRED_ROLES]
+        set_required_roles(dm_state(state), [int(r.id) for r in select.values])
         save_state(interaction.guild_id, state)
-        await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
+        await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
-    @discord.ui.button(label="Clear required roles", style=discord.ButtonStyle.secondary)
-    async def clear_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
-        dm = dm_state(state)
-        dm["required_roles"] = []
-        save_state(interaction.guild_id, state)
-        await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
-
-    @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="5) Log channel",
-                       channel_types=[discord.ChannelType.text], min_values=0, max_values=1)
-    async def pick_log(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        state = load_state(interaction.guild_id)
-        dm = dm_state(state)
-        dm["log_channel_id"] = int(select.values[0].id) if select.values else None
-        save_state(interaction.guild_id, state)
-        await interaction.response.edit_message(embed=self._summary_embed(interaction.user), view=self)
-
-    @discord.ui.button(label="2) Priority order", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Priority order", style=discord.ButtonStyle.secondary)
     async def priority_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         state = load_state(interaction.guild_id)
         dm = dm_state(state)
@@ -2217,7 +2419,41 @@ class DmSetupView(_AuthorizedView):
             "Priority order", "Roles in priority order, comma-separated",
             placeholder="Role A, Role B, Role C", default=current, paragraph=True, on_submit=submit))
 
-    @discord.ui.button(label="3) Template", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Clear required roles", style=discord.ButtonStyle.secondary)
+    async def clear_required_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(interaction.guild_id)
+        dm_state(state)["required_roles"] = []
+        save_state(interaction.guild_id, state)
+        await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._back(interaction)
+
+
+class DmMessageStepView(_AuthorizedView):
+    """Step 2: templates (per-role + default) and footer on one screen."""
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+
+    def _step_embed(self, user):
+        state = load_state(self.guild.id)
+        dm = dm_state(state)
+        templates = dm.get("templates") or {}
+        default_tpl = templates.get("default") or _default_dm_template(state, _partner_name(state))
+        per_role = [k for k in templates if k != "default"]
+        return rnk_status("DM setup — 2) Message", "\n".join([
+            f"Default template: {default_tpl[:200]}",
+            f"Per-role templates: {len(per_role)} set",
+            f"Footer: {dm.get('custom_footer') or 'default'}",
+        ]), user=user)
+
+    async def _back(self, interaction: discord.Interaction):
+        view = DmSetupView(self.guild)
+        await interaction.response.edit_message(embed=view._summary_embed(interaction.user), view=view)
+
+    @discord.ui.button(label="Template", style=discord.ButtonStyle.secondary)
     async def template_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         async def submit(it, role_text, message):
             st = load_state(it.guild_id)
@@ -2244,7 +2480,57 @@ class DmSetupView(_AuthorizedView):
 
         await interaction.response.send_modal(_TemplateModal(submit))
 
-    @discord.ui.button(label="4) Timeout", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Footer", style=discord.ButtonStyle.secondary)
+    async def footer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async def submit(it, value):
+            st = load_state(it.guild_id)
+            cleaned, _ = sanitize_dm_text(value)
+            dm_state(st)["custom_footer"] = cleaned.strip() or None
+            save_state(it.guild_id, st)
+            await it.response.send_message(embed=rnk_success("Footer updated", "Custom DM footer saved (empty = default).", user=it.user), ephemeral=True)
+
+        await interaction.response.send_modal(_TextModal(
+            "DM footer", "Custom footer for role-gated DMs (empty = default)",
+            placeholder="e.g. rnk • {server}", paragraph=True, on_submit=submit))
+
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._back(interaction)
+
+
+class DmSettingsStepView(_AuthorizedView):
+    """Step 3: timeout, log channel, network name on one screen.
+    Defaults are pre-filled (timeout / network name modals open with
+    the current value), so most setups can skip this step entirely."""
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+
+    def _step_embed(self, user):
+        state = load_state(self.guild.id)
+        dm = dm_state(state)
+        log = f"<#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "not set (falls back to icon log channel)"
+        return rnk_status("DM setup — 3) Settings", "\n".join([
+            f"Timeout: {dm.get('pending_timeout_hours')}h (pending DMs expire after this)",
+            f"Log channel: {log}",
+            f"Network name: {_network_name(state, self.guild.name)}",
+            "Defaults are already filled in — change only what you need.",
+        ]), user=user)
+
+    async def _back(self, interaction: discord.Interaction):
+        view = DmSetupView(self.guild)
+        await interaction.response.edit_message(embed=view._summary_embed(interaction.user), view=view)
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Log channel",
+                       channel_types=[discord.ChannelType.text], min_values=0, max_values=1)
+    async def pick_log(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        state = load_state(interaction.guild_id)
+        dm = dm_state(state)
+        dm["log_channel_id"] = int(select.values[0].id) if select.values else None
+        save_state(interaction.guild_id, state)
+        await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
+
+    @discord.ui.button(label="Timeout", style=discord.ButtonStyle.secondary)
     async def timeout_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         state = load_state(interaction.guild_id)
         dm = dm_state(state)
@@ -2264,20 +2550,7 @@ class DmSetupView(_AuthorizedView):
             "Pending timeout", "Hours before a pending DM expires",
             placeholder="72", default=str(dm.get("pending_timeout_hours") or 72), on_submit=submit))
 
-    @discord.ui.button(label="Footer", style=discord.ButtonStyle.secondary)
-    async def footer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async def submit(it, value):
-            st = load_state(it.guild_id)
-            cleaned, _ = sanitize_dm_text(value)
-            dm_state(st)["custom_footer"] = cleaned.strip() or None
-            save_state(it.guild_id, st)
-            await it.response.send_message(embed=rnk_success("Footer updated", "Custom DM footer saved (empty = default).", user=it.user), ephemeral=True)
-
-        await interaction.response.send_modal(_TextModal(
-            "DM footer", "Custom footer for role-gated DMs (empty = default)",
-            placeholder="e.g. rnk • {server}", paragraph=True, on_submit=submit))
-
-    @discord.ui.button(label="Set network name", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Network name", style=discord.ButtonStyle.secondary)
     async def network_name_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         state = load_state(interaction.guild_id)
 
@@ -2300,22 +2573,9 @@ class DmSetupView(_AuthorizedView):
             "Network name", "Custom network name, or 'clear' to reset",
             placeholder="Fugazi × /room", default=state.get("network_name") or "", on_submit=submit))
 
-    @discord.ui.button(label="6) Preview & confirm", style=discord.ButtonStyle.primary)
-    async def preview_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        state = load_state(interaction.guild_id)
-        dm = dm_state(state)
-        guild = interaction.guild
-        sample = render_dm_template(
-            (dm.get("templates") or {}).get("default") or _default_dm_template(state, _partner_name(state)),
-            interaction.user.mention, interaction.user.name, guild.name,
-            guild.member_count or 0, _partner_name(state),
-            ( _role_names_map(guild).get(int((dm.get("eligible_roles") or [0])[0]), "") if dm.get("eligible_roles") else ""),
-            datetime.now(timezone.utc))
-        embed = rnk_info("DM setup — preview",
-                         "This is what a new member would get (sample user = you):\n" + sample +
-                         "\n\n" + "\n".join(_dm_config_lines(guild, state)),
-                         user=interaction.user)
-        await interaction.response.send_message(embed=embed, view=DmConfirmView(guild), ephemeral=True)
+    @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
+    async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._back(interaction)
 
 
 class DmConfirmView(_AuthorizedView):
@@ -2345,7 +2605,7 @@ class DmConfirmView(_AuthorizedView):
 @_slash_dm_admin()
 async def dmsetup_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
-    embed = rnk_status("DM setup", "\n".join(_dm_config_lines(interaction.guild, state)), user=interaction.user)
+    embed = rnk_status("DM setup", "\n".join(_dm_summary_lines(interaction.guild, state)), user=interaction.user)
     await interaction.response.send_message(embed=embed, view=DmSetupView(interaction.guild), ephemeral=True)
 
 
@@ -2353,7 +2613,7 @@ async def dmsetup_slash(interaction: discord.Interaction):
 @_prefix_dm_admin()
 async def dmsetup_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
-    embed = rnk_status("DM setup", "\n".join(_dm_config_lines(ctx.guild, state)), user=ctx.author)
+    embed = rnk_status("DM setup", "\n".join(_dm_summary_lines(ctx.guild, state)), user=ctx.author)
     await ctx.send(embed=embed, view=DmSetupView(ctx.guild))
 
 
@@ -2980,6 +3240,274 @@ def _latest_broadcast(state):
     return broadcasts[max(broadcasts, key=lambda k: int(str(k).replace("bc", "") or 0))]
 
 
+def build_approval_embed(kind: str, guild_name: str, initiator_id: int, payload: dict) -> discord.Embed:
+    """The DM the other approver gets: who started it, which server,
+    exactly what will go out, how many people it reaches."""
+    if kind == "dmall":
+        targets = payload.get("targets") or []
+        batch = int(payload.get("batch_size") or BROADCAST_DEFAULT_BATCH)
+        delay = int(payload.get("delay_seconds") or BROADCAST_DEFAULT_DELAY)
+        batches = chunk_list(targets, batch)
+        est_seconds = len(targets) * BROADCAST_SPACING_SECONDS + max(0, len(batches) - 1) * delay
+        est = f"~{int(est_seconds // 60)}m {int(est_seconds % 60)}s" if est_seconds >= 60 else f"~{int(est_seconds)}s"
+        role = payload.get("role_id")
+        desc = (f"<@{int(initiator_id)}> wants to mass-DM **{len(targets)}** members in **{guild_name}**.\n\n"
+                f"**Message:** {payload.get('message')}\n\n"
+                f"Targeting {'role <@&' + str(role) + '>' if role else 'all non-bot members'} • "
+                f"Batches: **{len(batches)}** × {batch} • Delay between batches: **{delay}s** • Estimated time: **{est}**\n\n"
+                "Tap **Approve** to let it send, or **Deny** to stop it. "
+                f"This request expires in {APPROVAL_TIMEOUT_MINUTES} minutes.")
+        return rnk_embed("Approval needed — mass DM", desc, INVISIBLE, footer=f"rnk • {guild_name}")
+    desc = (f"<@{int(initiator_id)}> wants to post this announcement in **{guild_name}** and its partner server — it mentions @everyone/@here.\n\n"
+            f"**Message:** {payload.get('message')}\n\n"
+            "Tap **Approve** to let it post, or **Deny** to stop it. "
+            f"This request expires in {APPROVAL_TIMEOUT_MINUTES} minutes.")
+    return rnk_embed("Approval needed — announcement", desc, INVISIBLE, footer=f"rnk • {guild_name}")
+
+
+async def _resolve_user(guild, user_id):
+    """A Member/User object for an approver/initiator ID, or None."""
+    if guild is not None:
+        member = guild.get_member(int(user_id))
+        if member is not None:
+            return member
+    user = client.get_user(int(user_id))
+    if user is not None:
+        return user
+    try:
+        return await client.fetch_user(int(user_id))
+    except discord.DiscordException:
+        return None
+
+
+async def _send_approval_dm(approver, embed, view) -> str:
+    """Send the approval DM. Returns 'sent', 'closed' (DMs closed) or
+    'failed'. The view's message is kept so a timeout can edit it."""
+    if approver is None:
+        return "failed"
+    try:
+        msg = await approver.send(embed=embed, view=view)
+        view.message = msg
+        return "sent"
+    except discord.Forbidden:
+        return "closed"
+    except discord.DiscordException:
+        return "failed"
+
+
+async def _dm_user_best_effort(user, embed) -> str:
+    """Best-effort DM (used to tell the initiator an outcome).
+    Returns 'sent', 'closed' or 'failed'. Never raises."""
+    if user is None:
+        return "failed"
+    try:
+        await user.send(embed=embed)
+        return "sent"
+    except discord.Forbidden:
+        return "closed"
+    except discord.DiscordException:
+        return "failed"
+
+
+async def _request_approval(guild, state, kind, initiator, payload):
+    """Create the pending record and DM the other approver.
+    Returns (approval, send_status): send_status is 'sent', 'closed'
+    (their DMs are closed), 'failed', or 'no_second_approver' (the
+    initiator IS both approvers — the caller should run it directly).
+    When the DM can't be delivered the record is 'cancelled', so the
+    action can never run from it."""
+    dm = dm_state(state)
+    other = other_approver_id(guild, initiator.id)
+    if other is None:
+        return None, "no_second_approver"
+    ap = create_approval(dm, kind, initiator.id, other, payload)
+    save_state(guild.id, state)
+    approver = await _resolve_user(guild, other)
+    view = ApprovalView(guild.id, ap["id"], other)
+    status = await _send_approval_dm(
+        approver, build_approval_embed(kind, guild.name, initiator.id, payload), view)
+    if status != "sent":
+        ap["status"] = "cancelled"
+        ap["decided_at"] = datetime.now(timezone.utc).isoformat()
+        save_state(guild.id, state)
+    return ap, status
+
+
+async def _notify_approval_outcome(guild, state, ap, status):
+    """Tell the initiator what happened: log channel + best-effort DM.
+    Never sends the action itself."""
+    kind_label = "mass DM" if ap.get("kind") == "dmall" else "announcement"
+    verb = {"approved": "was approved — it is now sending",
+            "denied": "was denied — nothing was sent",
+            "expired": "expired with no answer — nothing was sent"}.get(status, status)
+    await _log_dm(guild, state, f"Approval {status}",
+                  f"The {kind_label} started by <@{ap['initiator_id']}> {verb}.")
+    initiator = await _resolve_user(guild, ap["initiator_id"])
+    if initiator is not None:
+        await _dm_user_best_effort(
+            initiator, rnk_embed(f"Approval {status}",
+                                 f"Your {kind_label} in **{guild.name}** {verb}.",
+                                 INVISIBLE, footer=f"rnk • {guild.name}"))
+
+
+def _create_broadcast_record(guild_id: int, author_id: int, payload: dict) -> str:
+    """Persist a broadcast (from an approved payload) and return its ID."""
+    state = load_state(guild_id)
+    dm = dm_state(state)
+    dm["broadcast_counter"] = int(dm.get("broadcast_counter") or 0) + 1
+    bid = f"bc{dm['broadcast_counter']}"
+    dm["broadcasts"][bid] = {
+        "id": bid, "message": payload["message"],
+        "role_id": payload.get("role_id"),
+        "batch_size": int(payload.get("batch_size") or BROADCAST_DEFAULT_BATCH),
+        "delay_seconds": int(payload.get("delay_seconds") or BROADCAST_DEFAULT_DELAY),
+        "targets": [int(t) for t in payload.get("targets") or []], "sent": [], "failed": {},
+        "status": "running", "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": int(author_id),
+        "approved_by": payload.get("approved_by"),
+    }
+    save_state(guild_id, state)
+    return bid
+
+
+async def _execute_approved_action(guild_id: int, ap: dict):
+    """Run an approved action — only ever called with an 'approved'
+    record. Anything else is a no-op (see approved_action_payload)."""
+    payload = approved_action_payload(ap)
+    if payload is None:
+        return
+    guild = client.get_guild(guild_id)
+    if guild is None:
+        return
+    if ap.get("kind") == "dmall":
+        payload = dict(payload)
+        payload["approved_by"] = ap.get("approver_id")
+        bid = _create_broadcast_record(guild_id, ap["initiator_id"], payload)
+        _broadcast_tasks[guild_id] = asyncio.create_task(_run_broadcast(guild_id, bid))
+        state = load_state(guild_id)
+        prog = broadcast_progress(((dm_state(state).get("broadcasts") or {}).get(bid) or {}))
+        await _log_dm(guild, state, "Broadcast started",
+                      f"Broadcast **{bid}** approved by <@{ap['approver_id']}> is sending to {prog['total']} members in {prog['batches_total']} batches.", INVISIBLE)
+        return
+    if ap.get("kind") == "announce":
+        state = load_state(guild_id)
+        here = None
+        if payload.get("channel_id"):
+            try:
+                here = guild.get_channel(int(payload["channel_id"]))
+            except (TypeError, ValueError):
+                here = None
+        if here is None:
+            here = guild.system_channel
+        if here is None:
+            await _log_dm(guild, state, "Announcement failed",
+                          "The approved announcement couldn't be posted — its channel is gone.", INVISIBLE)
+            return
+        where, error = await _post_announce(guild, state, payload.get("message") or "", here)
+        if error:
+            await _log_dm(guild, state, "Announcement partially posted",
+                          "Posted " + (" and ".join(where) if where else "nowhere") + f", but {error}.", INVISIBLE)
+        else:
+            await _log_dm(guild, state, "Announcement posted",
+                          f"Approved by <@{ap['approver_id']}>. Posted " + " and ".join(where) + ".", INVISIBLE)
+
+
+class ApprovalView(discord.ui.View):
+    """Approve/Deny buttons on the approval DM. ONLY the intended
+    approver may tap them — not the initiator, not anyone else."""
+
+    def __init__(self, guild_id: int, approval_id: str, approver_id: int):
+        super().__init__(timeout=APPROVAL_TIMEOUT_SECONDS)
+        self.guild_id, self.approval_id, self.approver_id = int(guild_id), approval_id, int(approver_id)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if int(interaction.user.id) == self.approver_id:
+            return True
+        try:
+            await interaction.response.send_message(
+                embed=rnk_error("Not allowed",
+                                "Only the person this approval was sent to can approve or deny it.",
+                                user=interaction.user), ephemeral=True)
+        except discord.DiscordException:
+            pass
+        return False
+
+    async def _decide(self, interaction: discord.Interaction, decision: str):
+        guild = client.get_guild(self.guild_id)
+        if guild is None:
+            try:
+                await interaction.response.edit_message(
+                    embed=rnk_error("Approval gone", "I can't find that server any more.",
+                                    user=interaction.user), view=None)
+            except discord.DiscordException:
+                pass
+            return
+        state = load_state(self.guild_id)
+        dm = dm_state(state)
+        ap = (_approval_store(dm) or {}).get(self.approval_id)
+        status = decide_approval(ap, decision) if ap is not None else None
+        save_state(self.guild_id, state)
+        if ap is None or status is None:
+            try:
+                await interaction.response.edit_message(
+                    embed=rnk_info("Already decided", "This approval was already handled.",
+                                   user=interaction.user), view=None)
+            except discord.DiscordException:
+                pass
+            return
+        if status == "approved":
+            embed = rnk_success("Approved", "You approved it — it's sending now.",
+                                user=interaction.user)
+        elif status == "denied":
+            embed = rnk_info("Denied", "You denied it — nothing was sent.",
+                             user=interaction.user)
+        else:
+            embed = rnk_info("Expired", "This request already expired — nothing was sent.",
+                             user=interaction.user)
+        try:
+            await interaction.response.edit_message(embed=embed, view=None)
+        except discord.DiscordException:
+            pass
+        await _log_dm(guild, state, f"Approval {status}",
+                      f"{'Mass DM' if ap.get('kind') == 'dmall' else 'Announcement'} started by "
+                      f"<@{ap['initiator_id']}> was {status} by <@{interaction.user.id}>.")
+        await _notify_approval_outcome(guild, state, ap, status)
+        if status == "approved":
+            await _execute_approved_action(self.guild_id, ap)
+
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success)
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._decide(interaction, "approved")
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger)
+    async def deny(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._decide(interaction, "denied")
+
+    async def on_timeout(self):
+        guild = client.get_guild(self.guild_id)
+        if guild is None:
+            return
+        state = load_state(self.guild_id)
+        dm = dm_state(state)
+        ap = (_approval_store(dm) or {}).get(self.approval_id)
+        if ap is None or ap.get("status") != "pending":
+            return
+        ap["status"] = "expired"
+        ap["decided_at"] = datetime.now(timezone.utc).isoformat()
+        save_state(self.guild_id, state)
+        try:
+            if getattr(self, "message", None) is not None:
+                await self.message.edit(
+                    embed=rnk_info("Approval expired",
+                                   "No answer in 10 minutes — nothing was sent."), view=None)
+        except discord.DiscordException:
+            pass
+        await _log_dm(guild, state, "Approval expired",
+                      f"{'Mass DM' if ap.get('kind') == 'dmall' else 'Announcement'} started by "
+                      f"<@{ap['initiator_id']}> expired with no answer — nothing was sent.")
+        await _notify_approval_outcome(guild, state, ap, "expired")
+
+
 class BroadcastConfirmView(_AuthorizedView):
     def __init__(self, guild, message, role, batch_size, delay_seconds, targets, skipped, author):
         super().__init__(timeout=300)
@@ -2992,24 +3520,41 @@ class BroadcastConfirmView(_AuthorizedView):
         if interaction.user.id != self.author.id:
             await interaction.response.send_message("Only the person who started this broadcast can confirm it.", ephemeral=True)
             return
+        payload = {"message": self.message,
+                   "role_id": int(self.role.id) if self.role else None,
+                   "batch_size": int(self.batch_size), "delay_seconds": int(self.delay_seconds),
+                   "targets": [int(t) for t in self.targets]}
+        if not needs_second_approval(interaction.guild, interaction.user.id):
+            # One person is both approvers (Elijah owns the server) —
+            # the confirm step alone is enough, no DM needed.
+            bid = _create_broadcast_record(interaction.guild_id, self.author.id, payload)
+            _broadcast_tasks[interaction.guild_id] = asyncio.create_task(_run_broadcast(interaction.guild_id, bid))
+            state = load_state(interaction.guild_id)
+            prog = broadcast_progress(((dm_state(state).get("broadcasts") or {}).get(bid) or {}))
+            await interaction.response.edit_message(embed=rnk_success(
+                "Broadcast started", f"Broadcast **{bid}** is sending to {prog['total']} members in {prog['batches_total']} batches. Progress is posted to the log channel. Use /dmallstatus to check it.",
+                user=interaction.user), view=None)
+            return
+        # Two-person approval: nothing sends until the other approver
+        # taps Approve on the DM the bot just sent them.
         state = load_state(interaction.guild_id)
-        dm = dm_state(state)
-        dm["broadcast_counter"] = int(dm.get("broadcast_counter") or 0) + 1
-        bid = f"bc{dm['broadcast_counter']}"
-        dm["broadcasts"][bid] = {
-            "id": bid, "message": self.message,
-            "role_id": int(self.role.id) if self.role else None,
-            "batch_size": int(self.batch_size), "delay_seconds": int(self.delay_seconds),
-            "targets": [int(t) for t in self.targets], "sent": [], "failed": {},
-            "status": "running", "created_at": datetime.now(timezone.utc).isoformat(),
-            "created_by": int(self.author.id),
-        }
-        save_state(interaction.guild_id, state)
-        _broadcast_tasks[interaction.guild_id] = asyncio.create_task(_run_broadcast(interaction.guild_id, bid))
-        prog = broadcast_progress(dm["broadcasts"][bid])
-        await interaction.response.edit_message(embed=rnk_success(
-            "Broadcast started", f"Broadcast **{bid}** is sending to {prog['total']} members in {prog['batches_total']} batches. Progress is posted to the log channel. Use /dmallstatus to check it.",
-            user=interaction.user), view=None)
+        ap, status = await _request_approval(interaction.guild, state, "dmall", interaction.user, payload)
+        if status == "sent":
+            await interaction.response.edit_message(embed=rnk_info(
+                "Waiting for approval",
+                f"Nothing sent yet — I DM'd <@{ap['approver_id']}> to approve this broadcast. "
+                f"They have {APPROVAL_TIMEOUT_MINUTES} minutes; if they deny it or don't answer, nothing sends.",
+                user=interaction.user), view=None)
+            await _log_dm(interaction.guild, state, "Approval requested",
+                          f"<@{interaction.user.id}> started a mass DM to {len(self.targets)} members — waiting on <@{ap['approver_id']}>.")
+        else:
+            reason = "their DMs are closed" if status == "closed" else "I couldn't reach them"
+            await interaction.response.edit_message(embed=rnk_error(
+                "Approval failed",
+                f"I couldn't DM <@{ap['approver_id']}> for approval ({reason}) — the broadcast was cancelled. Nothing was sent.",
+                user=interaction.user), view=None)
+            await _log_dm(interaction.guild, state, "Approval failed",
+                          f"Mass DM by <@{interaction.user.id}> cancelled — couldn't DM <@{ap['approver_id']}> for approval ({reason}).")
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3043,6 +3588,10 @@ async def _start_dmall_flow(interaction_or_ctx, guild, author, message, role, ba
     est_seconds = len(targets) * BROADCAST_SPACING_SECONDS + max(0, len(batches) - 1) * delay
     est = f"~{int(est_seconds // 60)}m {int(est_seconds % 60)}s" if est_seconds >= 60 else f"~{int(est_seconds)}s"
     warn = " (@everyone/@here became plain text.)" if had_ping else ""
+    other = other_approver_id(guild, author.id)
+    approval_note = (f"\n\nTwo-person approval: after you confirm, <@{other}> gets a DM to approve this — "
+                     f"nothing sends until they do (they have {APPROVAL_TIMEOUT_MINUTES} minutes)."
+                     if other is not None else "")
     embed = rnk_warning(
         "Confirm broadcast — nothing sent yet",
         f"**Message:** {cleaned}{warn}\n\n"
@@ -3050,12 +3599,12 @@ async def _start_dmall_flow(interaction_or_ctx, guild, author, message, role, ba
         f" ({'role ' + role.mention if role else 'all non-bot members'}). "
         f"Bots skipped: {skipped['bots']}. Members with closed DMs will be skipped and counted as failed.\n"
         f"Batches: **{len(batches)}** × {batch} • Delay between batches: **{delay}s** • Estimated time: **{est}**\n\n"
-        + BROADCAST_WARNING,
+        + BROADCAST_WARNING + approval_note,
         user=author)
     await respond(embed, BroadcastConfirmView(guild, cleaned, role, batch, delay, targets, skipped, author))
 
 
-@tree.command(name="dmall", description="Broadcast a DM to all members, or one role — confirm first")
+@tree.command(name="dmall", description="Broadcast a DM to all members, or one role — confirm first, then the other owner approves")
 @app_commands.describe(message="The DM text (max 1500 chars)",
                         role="Optional role — only members with this role get it",
                         batch_size="Members per batch, 1-25 (default 10)",
@@ -3316,7 +3865,7 @@ async def help_prefix(ctx: commands.Context):
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/welcome dm set <message>` then `/welcome dm enable`", False),
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name", False),
-                ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
+                ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
                  "Only the bot owner and the server owner can use rnk. "

@@ -1110,3 +1110,105 @@ def test_setup_view_buttons_block_unauthorized_users():
     _, kwargs = it_no.response.sent[0]
     assert kwargs.get("ephemeral") is True
     assert "Only the bot owner and the server owner" in kwargs["embed"].description
+
+
+# ============================================ simplified /dmsetup (3 steps) ===
+
+def test_set_eligible_roles_keeps_priority_and_caps():
+    dm = _dm(eligible_roles=[10, 20])
+    assert bot.set_eligible_roles(dm, [20, 30]) == [20, 30]  # existing order kept, new appended
+    assert bot.set_eligible_roles(dm, [30, 20]) == [20, 30]  # re-pick keeps stored order
+    assert bot.set_eligible_roles(dm, list(range(100, 130))) == list(range(100, 125))  # capped at 25
+    assert bot.set_eligible_roles(dm, []) == []  # empty pick clears
+
+
+def test_set_required_roles_caps_and_clears():
+    dm = _dm()
+    assert bot.set_required_roles(dm, [10, 20]) == [10, 20]
+    assert bot.set_required_roles(dm, [1, 2, 3, 4, 5, 6, 7]) == [1, 2, 3, 4, 5]  # capped at 5
+    assert bot.set_required_roles(dm, []) == []  # empty pick clears the gate
+
+
+def test_dm_summary_lines_is_short():
+    guild = _FakeGuild([_FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    state = _state_with_dm(eligible_roles=[10, 20], required_roles=[10, 20],
+                           pending_timeout_hours=72)
+    lines = bot._dm_summary_lines(guild, state)
+    assert len(lines) <= 6, f"summary should be short, got {len(lines)} lines: {lines}"
+    joined = "\n".join(lines)
+    assert "Roles:" in joined and "Need all of:" in joined
+    # Roles render as mentions in the embed (Discord shows the names).
+    assert "<@&10>" in joined and "<@&20>" in joined
+    assert "Timeout: 72h" in joined and "Sent:" in joined and "Pending:" in joined
+    # No line-by-line restatement of every default (that's /dmconfig's job).
+    for banned in ("Admin role:", "Shared roles", "Priority: first listed", "Footer:"):
+        assert banned not in joined, f"summary should not restate {banned!r}"
+
+
+def test_dm_summary_lines_empty_state():
+    guild = _FakeGuild([_FakeRole(10, "Verified")])
+    state = _state_with_dm()
+    lines = bot._dm_summary_lines(guild, state)
+    joined = "\n".join(lines)
+    assert "none set — nobody gets a DM yet" in joined
+    assert "none — any one role triggers" in joined
+
+
+def _view_labels(view):
+    import discord
+    return [(type(c).__name__, getattr(c, "label", None) or getattr(c, "placeholder", None))
+            for c in view.children]
+
+
+def test_dmsetup_main_view_has_four_buttons_no_selects():
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10, roles=[])
+    view = bot.DmSetupView(guild)
+    labels = _view_labels(view)
+    assert labels == [("Button", "1) Roles"), ("Button", "2) Message"),
+                      ("Button", "3) Settings"), ("Button", "Preview & confirm")], labels
+
+
+def test_dm_roles_step_view_has_both_role_selects():
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10, roles=[])
+    view = bot.DmRolesStepView(guild)
+    labels = _view_labels(view)
+    assert [t for t, _ in labels].count("RoleSelect") == 2
+    placeholders = [p for t, p in labels if t == "RoleSelect"]
+    assert any("Eligible roles" in p for p in placeholders)
+    assert any("Required roles" in p for p in placeholders)
+    buttons = [p for t, p in labels if t == "Button"]
+    assert buttons == ["Priority order", "Clear required roles", "← Back"], buttons
+
+
+def test_dm_message_step_view_buttons():
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10, roles=[])
+    view = bot.DmMessageStepView(guild)
+    labels = _view_labels(view)
+    assert labels == [("Button", "Template"), ("Button", "Footer"), ("Button", "← Back")], labels
+
+
+def test_dm_settings_step_view_controls():
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111, name="Fugazi", member_count=10, roles=[])
+    view = bot.DmSettingsStepView(guild)
+    labels = _view_labels(view)
+    assert [t for t, _ in labels].count("ChannelSelect") == 1
+    buttons = [p for t, p in labels if t == "Button"]
+    assert buttons == ["Timeout", "Network name", "← Back"], buttons
+
+
+def test_dmsetup_step_views_block_unauthorized_users():
+    import asyncio
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111)
+    for cls in (bot.DmRolesStepView, bot.DmMessageStepView, bot.DmSettingsStepView):
+        view = cls(guild)
+        it_ok = _fake_interaction(OWNER, 111)
+        it_ok.guild = guild
+        assert asyncio.run(view.interaction_check(it_ok)) is True
+        it_no = _fake_interaction(555, 111)
+        it_no.guild = guild
+        assert asyncio.run(view.interaction_check(it_no)) is False
