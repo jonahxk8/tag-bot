@@ -73,6 +73,30 @@ rnk-discord-bot/
 
 **Manage Roles is NOT needed** — 🪄 never assigns roles; it only reads them to decide who gets a DM.
 
+## Log webhook — automatic, like Bleed
+
+**No URL to paste.** Just set a log channel and 🪄 makes its own webhook in that channel:
+
+```
+/icon logchannel #icon-log
+```
+
+or in `/dmsetup` → **3) Settings** → pick a log channel. The first time 🪄 logs something there, it creates a webhook named `🪄` (with the bot's avatar) in that channel and sends every log through it. One webhook per log channel — the icon log channel and the DM log channel each get their own.
+
+**What gets logged** — everything, through one helper: icon added/removed/changed, rotation started/stopped, interval/mode changes, rotation errors and 429 backoffs, servers linked/unlinked, network name/channel changes, announcements posted/failed, welcome DMs enabled/disabled/set/tested, members queued for a welcome DM, required-roles gate met/not met, welcome DMs sent / DMs closed / failed / rate-limited / skipped (already sent), pending DMs expired, eligible roles deleted, template/role/priority/footer/timeout changes, DM system paused/resumed, users forgotten, broadcasts created/started/batch progress/done/cancelled/resumed, two-person approval requests/approvals/denials/expiries, unauthorized users trying a command (one log line per user per minute), and command errors. Every entry says who did it (name + user ID), what happened, which server, and when — never DM contents, and never a webhook URL or token.
+
+**If the webhook disappears** (deleted in Discord), 🪄 recreates it on the next log. **If 🪄 can't create one** (it needs the **Manage Webhooks** permission in the log channel), logs keep posting as normal channel messages and 🪄 tells you once in the log channel that it needs Manage Webhooks. Give it the permission and the next log switches to the webhook automatically.
+
+**Commands** (bot owner + server owner only, slash or `,` prefix):
+
+| Command | What it does |
+|---|---|
+| `/logwebhook status` | Whether webhook logging is active in the log channel (never shows a URL or token) |
+| `/logwebhook test` | Sends one test log through the webhook (or as a plain message if the webhook isn't available) |
+| `/logwebhook refresh` | Deletes 🪄's log webhook and makes a fresh one |
+
+Changing the log channel deletes the old channel's webhook. `/dmconfig` shows the webhook status too.
+
 ## Use it — icons
 
 ```
@@ -210,6 +234,7 @@ One file per guild — everything is scoped per guild, never leaks across server
   "icons": [{"name": "fugazi-1", "file": "fugazi-1.png"}],
   "current_index": 0, "running": true, "interval_minutes": 30, "mode": "order",
   "next_change": "2026-12-05T12:00:00+00:00", "log_channel_id": 123,
+  "log_webhooks": {"123": {"id": 111, "token": "..."}}, "log_webhook_warned": {},
   "partner_id": 456, "network_name": "Fugazi × /room", "announce_channel_id": 789,
   "welcome_dm_enabled": false, "welcome_dm_message": "Welcome to {server}, {user}...",
   "dm": {
@@ -260,6 +285,7 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/dmfooter [text]` | Custom DM footer | Bot owner + server owner |
 | `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first, then the other owner approves it in DM) | Bot owner + server owner |
 | `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls | Bot owner + server owner |
+| `/logwebhook status` / `test` / `refresh` | Webhook logging — 🪄 makes its own webhook in the log channel, like Bleed (no URL to paste) | Bot owner + server owner |
 
 Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …).
 
@@ -287,6 +313,7 @@ Manual (live, needs a test server + the bot invited):
 10. **Network name** — `/network name My Net` (or the `/dmsetup` button) → `/network status` title, announce embeds, and the join-DM footer all show `My Net`; `clear` goes back to `Server A × Server B`.
 11. **Embeds** — every embed (success, error, warning, announce, DM) shows the invisible `#2B2D31` bar on dark mode.
 12. **Two-person approval** — with two different approvers (Elijah + a different server owner): `/dmall` → confirm → the other owner gets a DM → Approve → members get it; Deny (or no answer in 10 min) → nothing sends. Same test for `/network announce` with `@everyone` in it. If Elijah owns the server, the confirm step alone sends it. Close the other approver's DMs → the action is cancelled with a clear message.
+13. **Log webhook** — set a log channel with `/icon logchannel #icon-log` → run any command (e.g. `/icon status` won't log, but `/icon start` will) → the log lands in the channel via a webhook named `🪄` (check the message's webhook author, not a plain bot message). Delete that webhook in Discord → run another logging command → 🪄 recreates it on the next log. Remove 🪄's Manage Webhooks permission in the channel → logs keep posting as plain messages, plus one "needs Manage Webhooks" warning. `/logwebhook status` shows active / not active, `/logwebhook test` sends one test log, `/logwebhook refresh` makes a fresh webhook. No webhook URL or token appears in any reply or log.
 
 ## Run the tests
 
@@ -295,4 +322,4 @@ pip install -r requirements.txt pytest
 python -m pytest tests/ -v
 ```
 
-No token or network needed — 87 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), and broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation).
+No token or network needed — 162 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation (invite-link parsing + resolution, plain server ID fallback), old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup, required-roles AND gate: one-of-two gets no DM and stays pending, both get the DM, both + eligible role gets the priority template, timeout still drops them), broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation), owner-only access, two-person approval, per-template required roles, and log webhooks (auto-creation on first log, reuse over plain channel messages, recreation after deletion, fallback + warn-once when creation fails, no webhook token ever printed, denial rate-limiting, DM-sent logging).

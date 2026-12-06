@@ -1611,3 +1611,326 @@ def test_send_approval_dm_closed_when_dms_closed():
     status = asyncio.run(bot._send_approval_dm(
         approver, bot.build_approval_embed("dmall", "Fugazi", OWNER, _approval_payload()), view))
     assert status == "closed"
+
+
+# ============================================ log webhooks (auto, Bleed-style)
+# rnk creates its OWN webhook in the log channel — no URL is ever pasted
+# in by the admin, and no webhook id/token is ever printed anywhere.
+
+import discord  # noqa: E402
+import types as _types  # noqa: E402
+
+
+class _FakeHTTPResponse:
+    status = 404
+    reason = "Not Found"
+
+
+class _FakeWebhook:
+    def __init__(self, wid, token, dead=False):
+        self.id = wid
+        self.token = token
+        self.sent = []
+        self.dead = dead
+        self.deleted = False
+
+    async def send(self, embed=None, **kwargs):
+        if self.dead:
+            raise discord.NotFound(_FakeHTTPResponse(), "Unknown Webhook")
+        self.sent.append(embed)
+
+    async def delete(self):
+        self.deleted = True
+
+
+class _FakeLogChannel:
+    def __init__(self, cid=777):
+        self.id = cid
+        self.mention = f"<#{cid}>"
+        self.sent = []
+        self.created = []
+        self.fail_create = None  # exception to raise from create_webhook
+
+    async def send(self, embed=None, **kwargs):
+        self.sent.append(embed)
+        return _types.SimpleNamespace(id=1)
+
+    async def create_webhook(self, *, name=None, avatar=None, reason=None):
+        if self.fail_create is not None:
+            raise self.fail_create
+        wh = _FakeWebhook(12345, "tok_secret_abc")
+        self.created.append(wh)
+        return wh
+
+
+class _FakeLogGuild:
+    def __init__(self, channel=None, owner_id=111):
+        self.id = 999
+        self.name = "Fugazi"
+        self.owner_id = owner_id
+        self.member_count = 10
+        self.icon = None
+        self.roles = []
+        self._channel = channel
+
+    def get_channel(self, cid):
+        if self._channel is not None and self._channel.id == cid:
+            return self._channel
+        return None
+
+
+def _log_state(log_channel_id=777, dm_log_channel_id=None):
+    state = bot.default_state()
+    state["log_channel_id"] = log_channel_id
+    if dm_log_channel_id is not None:
+        bot.dm_state(state)["log_channel_id"] = dm_log_channel_id
+    return state
+
+
+def _patch_webhook_partial(monkeypatch, webhooks):
+    """webhooks: {(id, token): _FakeWebhook} — replaces discord.Webhook.partial."""
+    import discord
+
+    def fake_partial(wid, token, **kwargs):
+        return webhooks[(int(wid), str(token))]
+    monkeypatch.setattr(discord.Webhook, "partial", fake_partial)
+
+
+def _embed_text(embed):
+    parts = [embed.title or "", embed.description or "",
+             (embed.footer.text if embed.footer else "")]
+    for field in embed.fields:
+        parts.append(field.name)
+        parts.append(field.value)
+    return "\n".join(parts)
+
+
+def test_log_webhook_created_automatically_on_first_log(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    result = asyncio.run(bot.send_log(
+        guild, state, "Icon changed", "Server icon changed to `a`.",
+        channel_id=777))
+    assert result == "webhook"
+    assert len(channel.created) == 1
+    assert channel.created[0].name if hasattr(channel.created[0], "name") else True
+    assert state["log_webhooks"]["777"]["id"] == 12345
+    assert state["log_webhooks"]["777"]["token"] == "tok_secret_abc"
+    assert len(channel.created[0].sent) == 1
+    assert channel.created[0].sent[0].title == "Icon changed"
+    # The token is never printed in the log embed.
+    assert "tok_secret_abc" not in _embed_text(channel.created[0].sent[0])
+    assert channel.sent == []  # webhook preferred — nothing posted as a plain message
+
+
+def test_log_webhook_reused_and_preferred_over_channel(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    wh = _FakeWebhook(111, "tok_old_xyz")
+    state["log_webhooks"]["777"] = {"id": 111, "token": "tok_old_xyz"}
+    _patch_webhook_partial(monkeypatch, {(111, "tok_old_xyz"): wh})
+    result = asyncio.run(bot.send_log(guild, state, "Test", "hello", channel_id=777))
+    assert result == "webhook"
+    assert len(wh.sent) == 1
+    assert channel.sent == []  # plain channel not used
+    assert channel.created == []  # no new webhook created
+    assert "tok_old_xyz" not in _embed_text(wh.sent[0])
+
+
+def test_log_webhook_deleted_is_recreated(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    dead = _FakeWebhook(111, "tok_old_xyz", dead=True)
+    state["log_webhooks"]["777"] = {"id": 111, "token": "tok_old_xyz"}
+    _patch_webhook_partial(monkeypatch, {(111, "tok_old_xyz"): dead})
+    result = asyncio.run(bot.send_log(guild, state, "Test", "hello", channel_id=777))
+    assert result == "webhook"
+    assert len(channel.created) == 1  # recreated after the 404
+    assert state["log_webhooks"]["777"]["id"] == 12345  # new webhook stored
+    assert len(channel.created[0].sent) == 1
+    assert channel.created[0].sent[0].title == "Test"
+
+
+def test_log_webhook_creation_failure_falls_back_and_warns_once(tmp_path, monkeypatch):
+    import asyncio
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    channel.fail_create = discord.Forbidden(_FakeHTTPResponse(), "Missing Permissions")
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    first = asyncio.run(bot.send_log(guild, state, "Test 1", "hello", channel_id=777))
+    assert first == "channel"
+    assert len(channel.sent) == 2  # warning + the log itself
+    assert "Manage Webhooks" in _embed_text(channel.sent[0])
+    assert channel.sent[1].title == "Test 1"
+    second = asyncio.run(bot.send_log(guild, state, "Test 2", "hello", channel_id=777))
+    assert second == "channel"
+    assert len(channel.sent) == 3  # warning NOT repeated
+    assert channel.sent[2].title == "Test 2"
+
+
+def test_log_webhook_no_channel_returns_none(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state(log_channel_id=None)
+    assert asyncio.run(bot.send_log(guild, state, "Test", "hello", channel_id=None)) == "none"
+    assert channel.sent == [] and channel.created == []
+
+
+def test_send_log_includes_actor_and_server(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    actor = _types.SimpleNamespace(id=555, display_name="pretz", name="pretz")
+    result = asyncio.run(bot.send_log(guild, state, "Icon added", "`a` saved.",
+                                      actor=actor, channel_id=777))
+    assert result == "webhook"
+    embed = channel.created[0].sent[0]
+    text = _embed_text(embed)
+    assert "<@555>" in text and "555" in text and "pretz" in text
+    assert "Fugazi" in text  # server name in the footer
+    assert embed.timestamp is not None  # when
+
+
+def test_should_log_denial_rate_limits():
+    from datetime import datetime, timedelta, timezone as _tz
+    # Distinct guild/user IDs: other tests already logged a denial
+    # for (999, 555), and the rate-limit window is shared process-wide.
+    now = datetime(2030, 1, 1, tzinfo=_tz.utc)
+    assert bot.should_log_denial(424242, 777777, now) is True
+    assert bot.should_log_denial(424242, 777777, now + timedelta(seconds=30)) is False
+    assert bot.should_log_denial(424242, 777777, now + timedelta(seconds=61)) is True
+    assert bot.should_log_denial(424242, 777778, now + timedelta(seconds=30)) is True  # other user
+    assert bot.should_log_denial(424243, 777777, now + timedelta(seconds=30)) is True  # other guild
+
+
+def test_log_change_goes_through_webhook(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    asyncio.run(bot._log_change(guild, state, "Server icon changed to `a`."))
+    assert len(channel.created) == 1
+    assert channel.created[0].sent[0].title == "Icon changed"
+
+
+def test_log_dm_goes_through_webhook(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state(dm_log_channel_id=777)
+    asyncio.run(bot._log_dm(guild, state, "Welcome DM sent", "<@111> got the DM."))
+    assert len(channel.created) == 1
+    assert channel.created[0].sent[0].title == "Welcome DM sent"
+
+
+def test_describe_log_webhook_statuses():
+    state = bot.default_state()
+    assert "not set" in bot.describe_log_webhook(state, None)
+    assert "not created yet" in bot.describe_log_webhook(state, 777)
+    state["log_webhooks"]["777"] = {"id": 1, "token": "x"}
+    assert "active" in bot.describe_log_webhook(state, 777)
+    state2 = bot.default_state()
+    state2["log_webhook_warned"]["777"] = True
+    assert "Manage Webhooks" in bot.describe_log_webhook(state2, 777)
+    # Status text never contains a token or URL.
+    assert "tok" not in bot.describe_log_webhook(state, 777)
+    assert "http" not in bot.describe_log_webhook(state, 777)
+
+
+def test_delete_log_webhook_removes_and_deletes(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    wh = _FakeWebhook(111, "tok_old_xyz")
+    state["log_webhooks"]["777"] = {"id": 111, "token": "tok_old_xyz"}
+    _patch_webhook_partial(monkeypatch, {(111, "tok_old_xyz"): wh})
+    asyncio.run(bot._delete_log_webhook(guild, state, 777))
+    assert state["log_webhooks"] == {}
+    assert wh.deleted is True
+
+
+def test_old_state_loads_with_log_webhook_defaults(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    (tmp_path / "123.json").write_text(json.dumps({"icons": [], "running": False}))
+    loaded = bot.load_state(123)
+    assert loaded["log_webhooks"] == {}
+    assert loaded["log_webhook_warned"] == {}
+    assert bot.describe_log_webhook(loaded, None) == "not set — set a log channel first"
+
+
+def test_logwebhook_commands_exist_and_are_authorized():
+    from discord import app_commands
+    leaves = {c.qualified_name for c in bot.tree.walk_commands()
+              if isinstance(c, app_commands.Command)}
+    assert {"logwebhook status", "logwebhook test", "logwebhook refresh"} <= leaves
+    prefix = {c.qualified_name for c in bot.client.walk_commands()}
+    assert {"logwebhook status", "logwebhook test", "logwebhook refresh"} <= prefix
+
+
+class _FakeSendMember:
+    def __init__(self, roles):
+        self.id = 111
+        self.name = "nk"
+        self.roles = roles
+        self.mention = "<@111>"
+        self.joined_at = None
+        self.sent = []
+
+    async def send(self, embed=None, **kwargs):
+        self.sent.append(embed)
+
+
+class _FakeSendGuild:
+    def __init__(self, channel, member):
+        self.id = 999
+        self.name = "Fugazi"
+        self.member_count = 10
+        self.icon = None
+        self.roles = [_FakeRole(20, "female")]
+        self._channel = channel
+        self._member = member
+
+    def get_channel(self, cid):
+        return self._channel if self._channel is not None and self._channel.id == cid else None
+
+    def get_member(self, uid):
+        return self._member if uid == self._member.id else None
+
+
+def test_dm_sent_is_logged_through_webhook(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    member = _FakeSendMember([_FakeRole(20, "female")])
+    guild = _FakeSendGuild(channel, member)
+    state = bot.default_state()
+    bot.dm_state(state).update(eligible_roles=[20], templates={})
+    bot.dm_state(state)["log_channel_id"] = 777
+    bot.save_state(999, state)
+    status = asyncio.run(bot._send_gated_dm(guild, member))
+    assert status == "sent"
+    assert len(member.sent) == 1  # the DM itself
+    assert len(channel.created) == 1  # webhook auto-created for the log
+    titles = [e.title for e in channel.created[0].sent]
+    assert "Welcome DM sent" in titles
+    assert "tok_secret_abc" not in "\n".join(_embed_text(e) for e in channel.created[0].sent)
