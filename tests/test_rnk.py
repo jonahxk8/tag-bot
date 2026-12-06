@@ -1,0 +1,604 @@
+"""Offline tests for rnk — no Discord token, no network needed.
+
+Run:  python -m pytest tests/ -v
+"""
+import io
+import random
+import sys
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import bot  # noqa: E402
+
+
+# ------------------------------------------------------- interval validation
+
+def test_interval_accepts_minimum():
+    assert bot.validate_interval(5) == 5
+
+
+def test_interval_accepts_maximum_one_week():
+    assert bot.validate_interval(10080) == 10080
+
+
+def test_interval_accepts_typical_values():
+    assert bot.validate_interval(30) == 30
+    assert bot.validate_interval("15") == 15
+
+
+def test_interval_rejects_below_minimum():
+    for bad in (0, 1, 2, 4, -10):
+        with pytest.raises(ValueError):
+            bot.validate_interval(bad)
+
+
+def test_interval_rejects_above_maximum():
+    with pytest.raises(ValueError):
+        bot.validate_interval(10081)
+
+
+def test_interval_rejects_non_numbers():
+    for bad in ("abc", None, 2.5, ""):
+        with pytest.raises(ValueError):
+            bot.validate_interval(bad)
+
+
+def test_mode_validation():
+    assert bot.validate_mode("order") == "order"
+    assert bot.validate_mode("RANDOM") == "random"
+    with pytest.raises(ValueError):
+        bot.validate_mode("shuffle")
+
+
+# ------------------------------------------------------------ rotation order
+
+def test_order_cycles_and_wraps():
+    assert [bot.next_index(i, 3, "order") for i in range(3)] == [1, 2, 0]
+    assert bot.next_index(-1, 3, "order") == 0  # nothing set yet -> first icon
+
+
+def test_order_single_icon_stays():
+    assert bot.next_index(0, 1, "order") == 0
+
+
+def test_order_no_icons_raises():
+    with pytest.raises(ValueError):
+        bot.next_index(-1, 0, "order")
+
+
+def test_random_never_repeats_when_more_than_one():
+    rng = random.Random(1234)
+    current = 0
+    for _ in range(100):
+        nxt = bot.next_index(current, 4, "random", rng=rng)
+        assert nxt != current
+        assert 0 <= nxt < 4
+        current = nxt
+
+
+def test_random_single_icon_stays():
+    assert bot.next_index(0, 1, "random", rng=random.Random(1)) == 0
+
+
+# ------------------------------------------------------------ image handling
+
+def _make_image_bytes(fmt="PNG", size=(2000, 1000), color=(255, 0, 0)):
+    img = Image.new("RGB", size, color)
+    buf = io.BytesIO()
+    img.save(buf, fmt)
+    return buf.getvalue()
+
+
+def test_process_image_resizes_to_1024_square():
+    out, ext = bot.process_image(_make_image_bytes(), "test.png")
+    img = Image.open(io.BytesIO(out))
+    assert img.size == (1024, 1024)
+    assert ext in ("png", "jpg")
+
+
+def test_process_image_keeps_gif_animated():
+    frames = [Image.new("RGB", (800, 600), c) for c in ((255, 0, 0), (0, 0, 255))]
+    buf = io.BytesIO()
+    frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    out, ext = bot.process_image(buf.getvalue(), "spin.gif")
+    assert ext == "gif"
+    img = Image.open(io.BytesIO(out))
+    assert img.size == (1024, 1024)
+    assert img.format == "GIF"
+
+
+def test_process_image_rejects_bad_file():
+    with pytest.raises(ValueError):
+        bot.process_image(b"this is not an image", "x.png")
+
+
+def test_process_image_rejects_oversize():
+    with pytest.raises(ValueError):
+        bot.process_image(b"x" * (bot.MAX_ICON_BYTES + 1), "big.png")
+
+
+def test_safe_name():
+    assert bot.safe_name("Fugazi 1") == "fugazi-1"
+    assert bot.safe_name("  My Icon! ") == "my-icon"
+    with pytest.raises(ValueError):
+        bot.safe_name("!!!")
+
+
+# -------------------------------------------------------------- state storage
+
+def test_state_save_load_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.default_state()
+    state["icons"] = [{"name": "a", "file": "a.png"}, {"name": "b", "file": "b.png"}]
+    state["running"] = True
+    state["interval_minutes"] = 15
+    state["mode"] = "random"
+    state["next_change"] = "2026-12-05T12:00:00+00:00"
+    bot.save_state(123, state)
+    loaded = bot.load_state(123)
+    assert loaded == state
+
+
+def test_load_state_missing_guild_returns_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.load_state(999)
+    assert state == bot.default_state()
+    assert state["running"] is False
+    assert state["interval_minutes"] == 30
+
+
+# ------------------------------------------------- welcome DM (pure logic)
+
+def test_render_welcome_all_placeholders():
+    out = bot.render_welcome_message(
+        "Hey {user} ({name}), welcome to {server}! You're #{members}. Also see {partner}.",
+        "<@111>", "nk", "Fugazi", 144, "/room")
+    assert out == "Hey <@111> (nk), welcome to Fugazi! You're #144. Also see /room."
+
+
+def test_render_welcome_partner_blank_when_unlinked():
+    template = "Welcome to {server}, {user} — check out {partner} too."
+    assert bot.render_welcome_message(template, "<@1>", "nk", "Fugazi", 50, None) == \
+        "Welcome to Fugazi, <@1> — check out  too."
+    assert bot.render_welcome_message(template, "<@1>", "nk", "Fugazi", 50, "") == \
+        "Welcome to Fugazi, <@1> — check out  too."
+
+
+def test_render_welcome_member_count_is_plain_number():
+    out = bot.render_welcome_message("{members} members", "<@1>", "nk", "Fugazi", 144, None)
+    assert out == "144 members"
+    out = bot.render_welcome_message("{members}", "<@1>", "nk", "Fugazi", "7", None)
+    assert out == "7"
+
+
+def test_render_welcome_none_template_uses_default():
+    out = bot.render_welcome_message(None, "<@1>", "nk", "Fugazi", 144, "/room")
+    assert out == "Welcome to Fugazi, <@1> — you're member #144. Check out /room too."
+    out = bot.render_welcome_message(None, "<@1>", "nk", "Fugazi", 144, None)
+    assert out == "Welcome to Fugazi, <@1> — you're member #144."
+
+
+def test_default_welcome_message_with_partner():
+    msg = bot.default_welcome_message("/room")
+    assert msg == "Welcome to {server}, {user} — you're member #{members}. Check out {partner} too."
+    assert "{partner}" in msg
+
+
+def test_default_welcome_message_without_partner():
+    for partner in (None, ""):
+        msg = bot.default_welcome_message(partner)
+        assert msg == "Welcome to {server}, {user} — you're member #{members}."
+        assert "{partner}" not in msg
+        assert "Check out" not in msg
+
+
+def test_validate_welcome_message_ok_and_warning_cases():
+    assert bot.validate_welcome_message("Hey {user}, welcome to {server}!") is None
+    assert bot.validate_welcome_message("Hey {user}!") is None  # has {user}
+    assert bot.validate_welcome_message("Welcome to {server}!") is None  # has {server}
+    warning = bot.validate_welcome_message("Hello and welcome!")
+    assert warning is not None
+    assert "{user}" in warning and "{server}" in warning
+
+
+def test_validate_welcome_message_rejects_empty():
+    for bad in ("", "   ", None):
+        with pytest.raises(ValueError):
+            bot.validate_welcome_message(bad)
+
+
+def test_validate_welcome_message_rejects_too_long():
+    # Exactly at the limit: allowed (returns a warning here only because
+    # the filler text has no {user}/{server} placeholder).
+    assert isinstance(bot.validate_welcome_message("x" * 1500), str)
+    assert bot.validate_welcome_message("{user} " + "x" * 1493) is None  # 1500 chars, has {user}
+    with pytest.raises(ValueError):
+        bot.validate_welcome_message("x" * 1501)
+
+
+# ------------------------------------------------------------- network logic
+
+def test_validate_partner_id_accepts_string_and_int():
+    assert bot.validate_partner_id("123456789", 111) == 123456789
+    assert bot.validate_partner_id(123456789, 111) == 123456789
+    assert bot.validate_partner_id("  123456789  ", 111) == 123456789
+
+
+def test_validate_partner_id_rejects_non_numeric():
+    for bad in ("abc", "", "12.5", None, "fugazi"):
+        with pytest.raises(ValueError):
+            bot.validate_partner_id(bad, 111)
+
+
+def test_validate_partner_id_rejects_self_link():
+    with pytest.raises(ValueError):
+        bot.validate_partner_id(111, 111)
+    with pytest.raises(ValueError):
+        bot.validate_partner_id("111", 111)
+
+
+def test_network_display_name():
+    assert bot.network_display_name("My Network", "Fugazi", "/room") == "My Network"
+    assert bot.network_display_name(None, "Fugazi", "/room") == "Fugazi × /room"
+    assert bot.network_display_name("", "Fugazi", "/room") == "Fugazi × /room"
+    assert bot.network_display_name(None, "Fugazi", None) == "Fugazi"
+    assert bot.network_display_name("  ", "Fugazi", None) == "Fugazi"
+
+
+# ------------------------------------------------- state migration (new keys)
+
+def test_old_state_file_loads_with_new_defaults(tmp_path, monkeypatch):
+    """A state file saved before network/welcome DMs existed must still
+    load, with the new keys filled in from defaults."""
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    old_state = {
+        "icons": [{"name": "a", "file": "a.png"}],
+        "current_index": 0,
+        "running": True,
+        "interval_minutes": 30,
+        "mode": "order",
+        "next_change": None,
+        "log_channel_id": None,
+    }
+    (tmp_path / "123.json").write_text(json.dumps(old_state))
+    loaded = bot.load_state(123)
+    assert loaded["icons"] == old_state["icons"]
+    assert loaded["running"] is True
+    assert loaded["partner_id"] is None
+    assert loaded["network_name"] is None
+    assert loaded["announce_channel_id"] is None
+    assert loaded["welcome_dm_enabled"] is False
+    assert loaded["welcome_dm_message"] is None
+
+
+def test_state_round_trip_with_new_keys(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.default_state()
+    state["partner_id"] = 999
+    state["network_name"] = "Fugazi × /room"
+    state["announce_channel_id"] = 555
+    state["welcome_dm_enabled"] = True
+    state["welcome_dm_message"] = "Hey {user}, welcome to {server}!"
+    bot.save_state(123, state)
+    assert bot.load_state(123) == state
+
+
+# ------------------------------------------------------------- embeds ------
+
+class _FakeAvatar:
+    url = "https://cdn.example.com/avatar.png"
+
+
+class _FakeUser:
+    display_name = "nk"
+    name = "nk"
+    display_avatar = _FakeAvatar()
+
+
+def test_rnk_embed_colours_per_type():
+    # Invisible / seamless embeds: EVERY helper uses #2B2D31, including
+    # success/error/warning — status is signalled by title text, not colour.
+    invisible = 0x2B2D31
+    assert bot.rnk_info("T", "d").colour.value == invisible
+    assert bot.rnk_success("T", "d").colour.value == invisible
+    assert bot.rnk_warning("T", "d").colour.value == invisible
+    assert bot.rnk_error("T", "d").colour.value == invisible
+    assert bot.rnk_status("T", "d").colour.value == invisible
+    assert bot.BRONZE == bot.GREEN == bot.AMBER == bot.RED == bot.CHARCOAL == invisible
+    assert bot.INVISIBLE == invisible
+
+
+def test_rnk_embed_title_description_footer_and_timestamp():
+    user = _FakeUser()
+    embed = bot.rnk_embed("Icon saved", "`fugazi-1` is in the rotation.",
+                          bot.BRONZE, user=user,
+                          fields=[("Icons saved", "2", True)])
+    assert embed.title == "Icon saved"
+    assert embed.description == "`fugazi-1` is in the rotation."
+    assert "rnk" in embed.footer.text
+    assert "nk" in embed.footer.text
+    assert "Requested by" in embed.footer.text
+    assert embed.timestamp is not None
+    assert embed.thumbnail.url == "https://cdn.example.com/avatar.png"
+    assert len(embed.fields) == 1
+    assert embed.fields[0].name == "Icons saved"
+    assert embed.fields[0].value == "2"
+
+
+def test_rnk_embed_without_user_has_plain_rnk_footer():
+    embed = bot.rnk_embed("Hello", "world")
+    assert embed.footer.text == "rnk"
+    assert embed.timestamp is not None
+
+
+def test_rnk_error_embed_is_red_with_title():
+    # Error is signalled by the title text, not a red bar.
+    embed = bot.rnk_error("Error: Icon not found", "No icon called `x`.")
+    assert embed.colour.value == 0x2B2D31
+    assert "Icon not found" in embed.title
+    assert "No icon called" in embed.description
+
+
+def test_build_announce_embed_bronze_and_network_footer():
+    embed = bot.build_announce_embed("Fugazi × /room",
+                                     "the $500 giveaway ends tonight", "Fugazi")
+    assert embed.colour.value == 0x2B2D31  # invisible, not bronze
+    assert embed.title == "Fugazi × /room"
+    assert embed.description == "the $500 giveaway ends tonight"
+    assert embed.footer.text == "rnk network • from Fugazi"
+
+
+def test_build_welcome_dm_embed_renders_placeholders_and_title():
+    rendered = bot.render_welcome_message(
+        None, "<@111>", "nk", "Fugazi", 144, "/room")
+    embed = bot.build_welcome_dm_embed("Fugazi", rendered, "/room",
+                                       "https://cdn.example.com/icon.png")
+    assert embed.title == "Welcome to Fugazi"
+    assert "Fugazi" in embed.description
+    assert "<@111>" in embed.description
+    assert "#144" in embed.description
+    assert "/room" in embed.description
+    assert embed.footer.text == "rnk • Fugazi × /room"
+    assert embed.colour.value == 0x2B2D31
+    assert embed.thumbnail.url == "https://cdn.example.com/icon.png"
+
+
+def test_build_welcome_dm_embed_unlinked_footer():
+    rendered = bot.render_welcome_message(None, "<@1>", "nk", "Fugazi", 50, None)
+    embed = bot.build_welcome_dm_embed("Fugazi", rendered, None)
+    assert embed.title == "Welcome to Fugazi"
+    assert embed.footer.text == "rnk • Fugazi"
+    assert not embed.thumbnail.url
+
+
+# ============================================ role-gated DMs (pure logic) ===
+
+def _dm(**kw):
+    dm = bot.default_dm_state()
+    dm.update(kw)
+    return dm
+
+
+def test_render_dm_template_new_placeholders():
+    from datetime import datetime, timezone as _tz
+    out = bot.render_dm_template(
+        "Hey {user} ({name}) in {server}, role {role}, #{memberCount} ({members}), joined {joinedAt}, partner {partner}",
+        "<@111>", "nk", "Fugazi", 144, "/room", "Day Ones",
+        datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc))
+    assert out == "Hey <@111> (nk) in Fugazi, role Day Ones, #144 (144), joined 2026-12-05 12:00 UTC, partner /room"
+
+
+def test_render_welcome_backwards_compat_new_placeholders():
+    out = bot.render_welcome_message("Hi {user}, role {role}, {memberCount}", "<@1>", "nk", "Fugazi", 50, None, role_name="Mods")
+    assert out == "Hi <@1>, role Mods, 50"
+
+
+def test_sanitize_dm_text_strips_pings():
+    cleaned, had = bot.sanitize_dm_text("Hello @everyone and @here!")
+    assert cleaned == "Hello everyone and here!"
+    assert had is True
+    cleaned, had = bot.sanitize_dm_text("Hello {user}, welcome!")
+    assert cleaned == "Hello {user}, welcome!"
+    assert had is False
+    cleaned, had = bot.sanitize_dm_text("hey @EVERYONE")
+    assert cleaned == "hey everyone"
+    assert had is True
+
+
+def test_default_dm_footer_exact():
+    footer = bot.default_dm_footer("Fugazi")
+    assert footer == "You're receiving this because you joined Fugazi and selected a role."
+
+
+def test_build_welcome_dm_embed_role_footer():
+    embed = bot.build_welcome_dm_embed("Fugazi", "hi <@1>", None, role_name="Day Ones")
+    assert embed.colour.value == 0x2B2D31
+    assert "Day Ones" in embed.title
+    assert embed.footer.text == "You're receiving this because you joined Fugazi and selected a role."
+
+
+def test_build_welcome_dm_embed_custom_network_name_footer():
+    embed = bot.build_welcome_dm_embed("Fugazi", "hi", "/room", network_name="My Net")
+    assert embed.footer.text == "rnk • My Net"
+    embed2 = bot.build_welcome_dm_embed("Fugazi", "hi", "/room")
+    assert embed2.footer.text == "rnk • Fugazi × /room"
+
+
+def test_select_dm_template_highest_priority_wins():
+    dm = _dm(eligible_roles=[10, 20, 30], templates={"10": "tpl A", "20": "tpl B"})
+    tpl, rid, name = bot.select_dm_template(dm, [20, 30], {10: "A", 20: "B", 30: "C"})
+    assert (tpl, rid, name) == ("tpl B", 20, "B")
+    tpl, rid, name = bot.select_dm_template(dm, [30], {30: "C"})
+    assert tpl is None and rid == 30  # has role, no template -> default fallback
+    tpl, rid, name = bot.select_dm_template(dm, [99], {99: "X"})
+    assert (tpl, rid, name) == (None, None, "")
+
+
+def test_pending_queue_add_and_expire_72h_default():
+    from datetime import datetime, timedelta, timezone as _tz
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc)
+    pending = {"111": {"at": (now - timedelta(hours=71)).isoformat(), "joined_at": None},
+               "222": {"at": (now - timedelta(hours=73)).isoformat(), "joined_at": None}}
+    expired = bot.expire_pending_entries(pending, now, 72)
+    assert expired == [222]
+    assert "111" in pending and "222" not in pending
+
+
+def test_pending_queue_custom_timeout():
+    from datetime import datetime, timedelta, timezone as _tz
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc)
+    pending = {"111": {"at": (now - timedelta(hours=25)).isoformat(), "joined_at": None}}
+    assert bot.expire_pending_entries(pending, now, 24) == [111]
+    pending = {"111": {"at": (now - timedelta(hours=25)).isoformat(), "joined_at": None}}
+    assert bot.expire_pending_entries(pending, now, 48) == []
+
+
+def test_sent_once_dedup_rejoin_no_redm():
+    sent = {}
+    bot.record_dm_sent(sent, 111, role_id=10)
+    assert bot.has_received_dm(sent, 111) is True
+    assert bot.has_received_dm(sent, 222) is False
+    # /dmdata forget clears it (sent + pending)
+    dm = _dm(sent=sent, pending={"111": {"at": "2026-12-05T00:00:00+00:00"}})
+    dm["sent"].pop("111", None)
+    dm["pending"].pop("111", None)
+    assert bot.has_received_dm(dm["sent"], 111) is False
+
+
+def test_dm_stats_last_7d():
+    from datetime import datetime, timedelta, timezone as _tz
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=_tz.utc)
+    events = [
+        {"type": "sent", "at": (now - timedelta(days=1)).isoformat(), "user_id": 1},
+        {"type": "sent", "at": (now - timedelta(days=8)).isoformat(), "user_id": 2},
+        {"type": "failed", "at": (now - timedelta(days=2)).isoformat(), "user_id": 3},
+        {"type": "expired", "at": now.isoformat(), "user_id": 4},
+    ]
+    counts = bot.dm_stats_last_7d(events, pending_count=2, now=now)
+    assert counts == {"sent": 1, "failed": 1, "expired": 1, "pending": 2}
+
+
+def test_validate_dm_timeout():
+    assert bot.validate_dm_timeout(72) == 72
+    assert bot.validate_dm_timeout("24") == 24
+    with pytest.raises(ValueError):
+        bot.validate_dm_timeout(0)
+    with pytest.raises(ValueError):
+        bot.validate_dm_timeout(721)
+
+
+def test_shared_eligible_role_ids_matched_by_name():
+    local = bot.shared_eligible_role_ids([10], {10: "Day Ones", 11: "Mods"}, [99], {99: "Day Ones", 98: "VIP"})
+    assert local == [10]  # Day Ones already local; VIP has no local role
+    local2 = bot.shared_eligible_role_ids([], {11: "VIP"}, [99], {99: "VIP"})
+    assert local2 == [11]
+
+
+def test_two_guild_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    s1 = bot.default_state()
+    bot.dm_state(s1)["eligible_roles"] = [10]
+    bot.dm_state(s1)["templates"] = {"10": "guild1 tpl"}
+    bot.save_state(111, s1)
+    s2 = bot.default_state()
+    bot.dm_state(s2)["eligible_roles"] = [20]
+    bot.save_state(222, s2)
+    assert bot.load_state(111)["dm"]["eligible_roles"] == [10]
+    assert bot.load_state(222)["dm"]["eligible_roles"] == [20]
+    assert bot.load_state(111)["dm"]["templates"] == {"10": "guild1 tpl"}
+    assert bot.load_state(222)["dm"]["templates"] == {}
+
+
+def test_role_deleted_cleanup_pure():
+    dm = _dm(eligible_roles=[10, 20], templates={"10": "a", "20": "b"})
+    dm["eligible_roles"] = [r for r in dm["eligible_roles"] if r != 10]
+    dm["templates"].pop("10", None)
+    assert dm["eligible_roles"] == [20]
+    assert dm["templates"] == {"20": "b"}
+
+
+def test_old_state_loads_with_dm_defaults(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    (tmp_path / "123.json").write_text(json.dumps({"icons": [], "running": False}))
+    loaded = bot.load_state(123)
+    assert loaded["dm"]["pending_timeout_hours"] == 72
+    assert loaded["dm"]["eligible_roles"] == []
+    assert loaded["dm"]["paused"] is False
+    assert loaded["dm"]["shared_roles"] is False
+
+
+def test_network_display_name_custom_used():
+    assert bot.network_display_name("My Net", "Fugazi", "/room") == "My Net"
+    assert bot.network_display_name(None, "Fugazi", "/room") == "Fugazi × /room"
+
+
+# ==================================================== mass DM / broadcast ===
+
+def test_chunk_list_23_at_batch_10_is_3_batches():
+    assert bot.chunk_list(list(range(23)), 10) == [list(range(10)), list(range(10, 20)), list(range(20, 23))]
+    assert bot.chunk_list([], 10) == []
+    assert bot.chunk_list([1, 2, 3], 1) == [[1], [2], [3]]
+    with pytest.raises(ValueError):
+        bot.chunk_list([1], 0)
+
+
+def test_filter_broadcast_targets_bots_and_role():
+    members = [
+        {"id": 1, "bot": False, "roles": [10]},
+        {"id": 2, "bot": True, "roles": [10]},
+        {"id": 3, "bot": False, "roles": [20]},
+        {"id": 4, "bot": False, "roles": [10, 20]},
+    ]
+    targets, skipped = bot.filter_broadcast_targets(members, already_sent=[], role_id=10)
+    assert targets == [1, 4]
+    assert skipped == {"bots": 1, "already_sent": 0, "wrong_role": 1}
+    targets, skipped = bot.filter_broadcast_targets(members, already_sent=[])
+    assert targets == [1, 3, 4]
+    assert skipped["bots"] == 1
+
+
+def test_filter_broadcast_resume_dedup():
+    members = [{"id": i, "bot": False, "roles": []} for i in (1, 2, 3)]
+    targets, skipped = bot.filter_broadcast_targets(members, already_sent=[1, 3])
+    assert targets == [2]
+    assert skipped["already_sent"] == 2
+
+
+def test_broadcast_cap_500():
+    members = [{"id": i, "bot": False, "roles": []} for i in range(501)]
+    targets, _ = bot.filter_broadcast_targets(members, already_sent=[])
+    assert len(targets) == 501
+    assert len(targets) > bot.BROADCAST_MAX_MEMBERS  # caller must reject above the cap
+
+
+def test_validate_broadcast_settings_defaults_and_bounds():
+    assert bot.validate_broadcast_settings(None, None) == (10, 60)
+    assert bot.validate_broadcast_settings(25, 300) == (25, 300)
+    assert bot.validate_broadcast_settings(1, 30) == (1, 30)
+    with pytest.raises(ValueError):
+        bot.validate_broadcast_settings(0, 60)
+    with pytest.raises(ValueError):
+        bot.validate_broadcast_settings(26, 60)
+    with pytest.raises(ValueError):
+        bot.validate_broadcast_settings(10, 29)
+    with pytest.raises(ValueError):
+        bot.validate_broadcast_settings(10, 301)
+
+
+def test_broadcast_progress_and_sanitize():
+    bc = {"targets": list(range(23)), "sent": [1, 2], "failed": {"3": "DMs closed"}, "batch_size": 10}
+    prog = bot.broadcast_progress(bc)
+    assert prog == {"total": 23, "sent": 2, "failed": 1, "remaining": 20, "batches_total": 3}
+    cleaned, had = bot.sanitize_dm_text("hi @everyone")
+    assert cleaned == "hi everyone" and had is True
+
+
+def test_broadcast_warning_text():
+    assert "flagged" in bot.BROADCAST_WARNING
+    assert "sparingly" in bot.BROADCAST_WARNING

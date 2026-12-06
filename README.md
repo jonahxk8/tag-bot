@@ -1,35 +1,261 @@
-# Discord Tag Rotator
+# rnk — server icon rotator, network + welcome DMs
 
-Cycles your Discord server tag through the guilds in `guilds.txt`.
+A Discord bot that changes your server icon automatically, every X **minutes** — you pick the time. It can also link two servers into a network (post in both at once), DM each new member a custom welcome message, send **role-gated** welcome DMs (only when a member picks a role), and broadcast a DM to all members or one role.
 
-## Local run
+**Library: discord.py** (`discord.py>=2.3` — see `requirements.txt`). Commands are **both slash and `,` prefix**: e.g. `/dmsetup` and `,dmsetup` do the same thing.
 
-```bash
-cp .env.example .env        # then fill in DISCORD_TOKEN
-set -a; source .env; set +a
-./tag_rotator.sh
+## Assumptions
+
+- Bot name = **rnk**; library = **discord.py** (what the bot already uses).
+- **Option A pending queue is implemented, Option B onboarding event is not** — Discord exposes no reliable onboarding-complete event, so rnk queues a joiner and DMs them when an eligible role appears.
+- The existing `/welcome dm` message is the **default template** for the role-gated system.
+- Network mode = existing `/network link`; each server keeps its own templates, plus an optional shared-role-list toggle (`/network sharedroles`).
+
+## Embeds — invisible / seamless
+
+Every reply rnk sends is an embed — no plain-text replies, no emoji spam. All embeds use colour **`#2B2D31`** (Discord's dark embed/channel background), so the left colour bar blends into dark mode and is effectively **invisible**. There is no bright bronze/green/red/amber bar anywhere. Success, error and warning are signalled **only in the title text** (e.g. "Saved" / "Error" / "Paused") and description, never in colour. The luxury look comes from clean titles, fields, thumbnails, footers and UTC timestamps.
+
+Every embed goes through one shared helper in `bot.py` — `rnk_embed()` (plus `rnk_success` / `rnk_error` / `rnk_warning` / `rnk_info` / `rnk_status`, and `build_announce_embed` / `build_welcome_dm_embed`). All of them return colour `0x2B2D31`. Network announcements are embeds titled with the network name, footer `rnk network • from {server}`. Join DMs are embeds titled `Welcome to {server}`, with the server icon as thumbnail.
+
+## Project structure + dependencies
+
+```
+rnk-discord-bot/
+  bot.py            # everything: icon rotation, network, welcome DMs,
+                    # role-gated DMs, setup flow, mass-DM broadcasts
+                    # (single file, ~2,900 lines, split into sections)
+  requirements.txt  # discord.py>=2.3, Pillow>=10.0, python-dotenv>=1.0
+  Procfile          # worker: python bot.py
+  railway.json      # startCommand: python bot.py
+  .env.example      # DISCORD_TOKEN, optional RNK_DATA_DIR
+  tests/test_rnk.py # 65 offline tests, no token/network needed
+  data/             # created at runtime: per-guild JSON + saved icons
 ```
 
-Ctrl+C stops it.
+`bot.py` sections: pure logic (testable offline) → storage → embeds → `/icon` → `/network` → `/welcome dm` → role-gated DM engine (queue, events) → DM admin commands + setup flow → mass-DM broadcasts → rotation loop → `main()`.
 
-## Options
+## Setup — phone only, no computer needed
 
-| Variable        | Default      | Purpose                                      |
-|-----------------|--------------|----------------------------------------------|
-| `DISCORD_TOKEN` | (required)   | Account token. Set in Railway, never commit. |
-| `DELAY`         | `10`         | Seconds between guild switches.              |
-| `GUILD_IDS`     | unset        | Comma-separated IDs; overrides `guilds.txt`. |
-| `GUILDS_FILE`   | `guilds.txt` | Path to a different guild list.              |
+### 1. Create the bot (5 min, in your phone browser)
 
-## Deploy to Railway
+1. Go to [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** → name it `rnk` → Create.
+2. Left menu → **Bot** → **Reset Token** → copy the token. **Never share it.**
+3. Same page, scroll to **Privileged Gateway Intents** — turn **Server Members Intent ON** and **Message Content Intent ON**. (Members: welcome DMs need it. Message Content: the `,` prefix commands need it.)
+4. Left menu → **OAuth2 → URL Generator**:
+   - Scopes: tick `bot` and `applications.commands`
+   - Bot Permissions: tick `Manage Server` and `Create Instant Invite` (invite permission is for the partner-server link in welcome DMs)
+   - Copy the URL at the bottom, open it, pick your server, authorize.
 
-1. Push this folder to a GitHub repo (the `.gitignore` keeps `.env` out).
-2. In Railway: **New Project → Deploy from GitHub repo** and pick the repo.
-3. Open the service's **Variables** tab and add `DISCORD_TOKEN`. Optionally add `DELAY`.
-4. Railway builds the Dockerfile and starts the script. No public port or domain is needed, so don't generate one.
-5. Watch **Deployments → Logs** to confirm it's switching tags.
+### 2. Host it on Railway (free tier works)
 
-## Updating the tag list
+1. Put this folder on GitHub (upload it from your phone via the GitHub app / site).
+2. In [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo** → pick the rnk repo.
+3. Go to **Variables** → add `DISCORD_TOKEN` = the token from step 1.
+4. Railway auto-detects the Python app and runs `python bot.py` (see `railway.json` / `Procfile`). Wait for it to say "Logged in as rnk".
 
-Edit `guilds.txt`, commit, and push. Railway redeploys automatically.
-Changing `DELAY` or `GUILD_IDS` in Variables restarts the service without a redeploy.
+> ⚠️ Railway's disk is ephemeral: if you redeploy, saved icons/settings in `data/` can be lost. Re-add your icons after a redeploy, or attach a Railway Volume mounted at `/app/data` to keep them.
+
+## Intents / permissions
+
+| Needed | Why |
+|---|---|
+| Server Members intent (portal + code) | `on_member_join` / role updates never fire without it |
+| Message Content intent (portal + code) | `,` prefix commands in guilds |
+| Manage Server (bot permission) | Change the server icon |
+| Create Instant Invite | Partner-server invite link in legacy welcome DMs |
+| Send Messages + Read Message History in log channel | Log / announce posts |
+| Manage Server for admins (or server owner, or `/dmadminrole`) | DM + network settings |
+| Owner OR Manage Server | Mass-DM broadcasts (`/dmall`) — stricter than other DM commands |
+
+**Manage Roles is NOT needed** — rnk never assigns roles; it only reads them to decide who gets a DM.
+
+## Use it — icons
+
+```
+/icon add image:<attach a pic> name:fugazi-1
+/icon add image:<attach a pic> name:fugazi-2
+/icon start 30
+```
+
+That's it — the icon now changes every 30 minutes. Interval range **5–10,080 minutes** (5 min minimum — Discord rate-limits server edits, so 1 minute would get blocked).
+
+## Network (Fugazi + /room)
+
+Link two servers so they act as one network: post an announcement in both at once, and new members get told about the partner server. Example setup is **Fugazi** (main community) + **/room** (giveaway hub) — no server IDs or invite links are hardcoded, you link whatever two servers you want.
+
+### Setup order
+
+1. **Invite rnk to both servers** with the URL from step 1 above.
+2. **Copy the other server's ID** (Developer Mode ON: Discord Settings → Advanced → Developer Mode. Then Server Settings → tap the server name → **Copy Server ID**).
+3. **In Fugazi**, run `/network link <paste the /room server ID>`. That's it — the link works both ways.
+4. **In each server**, run `/network channel #announcements` to pick where network posts land. If you skip this, partner posts go to that server's system channel, or the first channel the bot can send in.
+5. Set the network name: `/network name Fugazi × /room` — or use the **"Set network name" button in `/dmsetup`** (same setting, wherever you find it first). `/network name clear` resets to the default (`Fugazi × /room` — the two server names joined). The custom name is used everywhere: the `/network status` title, the announce embed title/footer, and the join-DM footer when linked (e.g. `rnk • Fugazi × /room`).
+6. Check it with `/network status` in either server.
+
+### Use it
+
+```
+/network announce message:the $500 giveaway ends tonight — get your entries in!
+```
+
+| Command | What it does | Who can use it |
+|---|---|---|
+| `/network link <server_id>` | Link this server to a partner server (bot must be in both) | Manage Server |
+| `/network unlink` | Remove the link | Manage Server |
+| `/network status` | Title = network name; partner, announce channel | Anyone |
+| `/network name <name>` | Custom network name — or `clear` to reset | Manage Server |
+| `/network channel [#channel]` | Set/clear the announce channel | Manage Server |
+| `/network announce <message> [#channel]` | Post in this server + the partner server | Manage Server |
+| `/network sharedroles on\|off` | Share the DM-eligible role list across linked servers, matched by role NAME (default off; templates stay per-server) | DM admin |
+
+## Join DMs (legacy)
+
+When someone joins, rnk can DM them a custom welcome message. **It's OFF by default.**
+
+```
+/welcome dm set message:yo {user} welcome to {server} — you're member #{members}. we run giveaways in {partner} too, tap in
+/welcome dm preview
+/welcome dm test
+/welcome dm enable
+```
+
+Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (plain number), `{partner}` (blank if unlinked). Max **1500 characters**. If a new member joins a linked server, the DM also adds a fresh 7-day invite link to the partner server — only when the bot can make one. If someone's DMs are closed, the bot logs it and moves on.
+
+## Role-gated welcome DMs — 3-minute admin guide
+
+**The idea:** a new member only gets a welcome DM when they pick (gain) one of your chosen roles. Until then they sit in a pending queue (default **72 hours**, then the entry expires).
+
+**Setup in 2 minutes — run `/dmsetup` (or `,dmsetup`):**
+1. **Pick roles** — multi-select dropdown, up to 25. These are the DM-eligible roles.
+2. **Priority** — first in the list = highest priority. If a member has several eligible roles, they get the highest-priority one's template.
+3. **Template** — write/edit a template per role, plus the default. Your existing `/welcome dm` message *is* the default template.
+4. **Timeout** — how long a pending entry lives (default 72h).
+5. **Log channel** — where "DMs closed" / role-deleted / expiry notes go.
+6. **Preview & confirm** — see the DM rendered for you, tap **Confirm — go live**.
+
+There's also a **"Set network name"** button in the same setup flow.
+
+**How it works:** join → pending queue (bots skipped) → eligible role appears → DM sent (at least 1 second apart, 429s respected). **Sent once, ever:** a member who already got a DM never gets a second one, even if they leave/rejoin or gain another role. If the bot restarts mid-queue, it resumes on startup: expired entries are dropped, members who already have an eligible role get queued again. If an eligible role is deleted, it's removed from config and the admin is told in the log channel. If the bot loses permissions or config is invalid, sending pauses and a warning goes to the log channel instead of failing silently. DMs closed/blocked (403) are logged as "DMs closed" and never retried. Members who left before sending are never DM'd (checked first). `@everyone`/`@here` in a template become plain text, with a warning to the admin. Templates never auto-add links.
+
+**Placeholders:** `{user}` `{name}` `{server}` `{members}` `{memberCount}` `{role}` `{joinedAt}` `{partner}` — plus the old `{name}`/`{members}`/`{partner}` still work.
+
+**DM footer:** `You're receiving this because you joined {server} and selected a role.` — or your custom footer via `/dmfooter <text>`.
+
+**Quick commands** (slash + `,` prefix, DM admin = server owner, Manage Server, or `/dmadminrole` role):
+
+| Command | What it does |
+|---|---|
+| `/dmsetup` | Interactive setup flow (above) |
+| `/dmroles add @role` / `remove` / `list` | Quick role edits (slash subcommands, or `,dmroles add @role`) |
+| `/dmtemplate [@role] <message>` | Set a template directly (no role = default) |
+| `/dmpriority [Role A, Role B]` | Show/set priority order |
+| `/dmtest @user` | Send a test DM using the template they'd get; reports delivered/failed |
+| `/dmstats` | Sent / failed / pending / expired, last 7 days |
+| `/dmpause` / `/dmresume` | Turn the whole DM system off/on, config kept |
+| `/dmdata forget @user` | Delete that user's sent + pending records in this server (they can get a DM again) |
+| `/dmconfig` | Config summary: roles + priority, timeout, log channel, paused, default template |
+| `/dmadminrole [@role]` | Who can run DM commands (empty = Manage Server) |
+| `/dmfooter [text]` | Custom DM footer (empty = default) |
+
+## Mass DM / broadcast (`/dmall`)
+
+> ⚠️ **Warning: mass DMs are the fastest way to get a bot flagged by Discord.** Use sparingly, only to members who expect it, and keep batches slow — that's why the defaults are slow.
+
+```
+/dmall message:the $500 giveaway ends tonight! [role:@Day Ones] [batch_size:10] [delay_seconds:60]
+```
+
+- **Confirm first:** nothing sends until you tap **Confirm** on an ephemeral embed showing exactly how many members will be targeted (after filtering), how many batches, estimated time, and the flagging warning. **Cancel** discards it.
+- **Targeting:** all non-bot members by default; optional `[role]` limits it to that role. Bots are skipped. Members with closed DMs are skipped and counted as failed.
+- **Limits:** cap **500 members** per broadcast (split by role if more). Defaults: batch **10**, delay **60s** between batches, ~**2s** between sends inside a batch. `batch_size` 1–25, `delay_seconds` 30–300. On 429, the queue respects `retry_after` and pauses.
+- **Progress:** live summary per batch in the log channel (sent / failed / remaining, batch X of Y), plus a final summary — not one message per user.
+- **Controls:** `/dmallstatus` (progress), `/dmallcancel` (cancels it; sent records kept), `/dmallresume` (resumes the same broadcast from where it stopped — already-sent members are never re-DM'd, via stored broadcast ID + sent user IDs).
+- **Who:** server owner **or** Manage Server only — stricter than the other DM commands. Prefix: `,dmall <message>`, `,dmall status`, `,dmall cancel`, `,dmall resume`.
+
+## JSON file format (`data/<guild_id>.json`)
+
+One file per guild — everything is scoped per guild, never leaks across servers. Migration-safe: old files load with new keys filled from defaults.
+
+```json
+{
+  "icons": [{"name": "fugazi-1", "file": "fugazi-1.png"}],
+  "current_index": 0, "running": true, "interval_minutes": 30, "mode": "order",
+  "next_change": "2026-12-05T12:00:00+00:00", "log_channel_id": 123,
+  "partner_id": 456, "network_name": "Fugazi × /room", "announce_channel_id": 789,
+  "welcome_dm_enabled": false, "welcome_dm_message": "Welcome to {server}, {user}...",
+  "dm": {
+    "paused": false,
+    "eligible_roles": [111, 222],
+    "templates": {"111": "Welcome {user}, you picked {role}!", "default": "Welcome to {server}, {user}!"},
+    "pending_timeout_hours": 72,
+    "log_channel_id": 123,
+    "admin_role_id": null,
+    "custom_footer": null,
+    "shared_roles": false,
+    "sent": {"333": {"at": "2026-12-05T12:00:00+00:00", "role_id": 111}},
+    "pending": {"444": {"at": "2026-12-05T11:00:00+00:00", "joined_at": "2026-12-05T11:00:00+00:00"}},
+    "events": [{"type": "sent", "at": "2026-12-05T12:00:00+00:00", "user_id": 333}],
+    "broadcasts": {"bc1": {"message": "...", "role_id": null, "batch_size": 10, "delay_seconds": 60,
+                            "targets": [1, 2], "sent": [1], "failed": {}, "status": "done",
+                            "created_at": "...", "created_by": 555}},
+    "broadcast_counter": 1
+  }
+}
+```
+
+Only IDs, role IDs and timestamps are stored — never DM message content beyond templates/config. `sent` is the sent-once record; `pending` is the queue; `events` (capped at 1000) feeds `/dmstats`; `broadcasts` stores the message + target/sent lists so a resume never re-DMs anyone.
+
+## Command cheat-sheet
+
+| Command | What it does | Who can use it |
+|---|---|---|
+| `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Manage Server for changes; anyone for list/status/help |
+| `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network | Manage Server / DM admin for sharedroles |
+| `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Manage Server for changes |
+| `/dmsetup` | Role-gated DM setup flow (roles, priority, templates, timeout, log channel, network name, preview) | DM admin |
+| `/dmroles add` / `remove` / `list` | Eligible roles | DM admin |
+| `/dmtemplate [@role] <message>` | Set a template | DM admin |
+| `/dmpriority [order]` | Priority order | DM admin |
+| `/dmtest @user` | Test DM | DM admin |
+| `/dmstats` | Last-7-days counts | DM admin |
+| `/dmpause` / `/dmresume` | Pause / resume DMs | DM admin |
+| `/dmdata forget @user` | Delete sent + pending records | DM admin |
+| `/dmconfig` | Config summary | DM admin |
+| `/dmadminrole [@role]` | DM admin role | DM admin |
+| `/dmfooter [text]` | Custom DM footer | DM admin |
+| `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first) | Owner or Manage Server |
+| `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls | Owner or Manage Server |
+
+Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …).
+
+## Notes
+
+- **Animated GIF icons** need your server to have the animated-icon perk — Boost Level 1 or higher. Without it, a GIF will show as a still image. The bot warns you when you add one.
+- **Max 50 icons** per server.
+- Rotation is checked every 60 seconds, so a change lands within a minute of its due time.
+- If the bot loses Manage Server, rotation pauses itself instead of erroring forever — give it the permission back and run `/icon start` again.
+
+## Test plan
+
+Manual (live, needs a test server + the bot invited):
+
+1. **Join with eligible role** — member joins already holding an eligible role → DM arrives with that role's template.
+2. **Join without one** — member joins with no eligible role → no DM, pending entry appears in `/dmstats`.
+3. **Role added later** — give the pending member an eligible role → DM arrives, once.
+4. **Multiple eligible roles with priority** — member has two eligible roles → highest-priority template wins.
+5. **DMs closed** — member with DMs closed → no DM, "DMs closed" in the log channel, counted as failed.
+6. **Bot restart mid-queue** — restart with pending members → expired entries dropped, members with an eligible role still get their DM, nobody gets a second one.
+7. **Timeout expiry** — pending entry older than the timeout (set a short one to test) → expires, counted in `/dmstats`.
+8. **Two servers, different configs** — different roles/templates per server → each server's members get only their own server's DM.
+9. **Mass DM** — `/dmall` to a small role → confirm embed shows the count/batches/ETA → Confirm → members get it in batches; `/dmallstatus` shows progress; `/dmallcancel` then `/dmallresume` sends only the remainder.
+10. **Network name** — `/network name My Net` (or the `/dmsetup` button) → `/network status` title, announce embeds, and the join-DM footer all show `My Net`; `clear` goes back to `Server A × Server B`.
+11. **Embeds** — every embed (success, error, warning, announce, DM) shows the invisible `#2B2D31` bar on dark mode.
+
+## Run the tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest tests/ -v
+```
+
+No token or network needed — 65 offline tests cover interval validation, rotation order/random, image processing, state save/load, welcome-DM rendering/validation, network link validation, old-state migration, invisible embeds (`0x2B2D31` everywhere), role-gated DM logic (pending add/expire at 72h default + custom timeout, priority template selection + default fallback, sent-once dedup, `{role}`/`{memberCount}`/`{joinedAt}` rendering, `@everyone`/`@here` stripping, two-guild isolation, role-deleted cleanup), and broadcast logic (batch chunking, target filtering, resume dedup, 500 cap, broadcast settings validation).
