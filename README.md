@@ -28,7 +28,7 @@ rnk-discord-bot/
   Procfile          # worker: python bot.py
   railway.json      # startCommand: python bot.py
   .env.example      # DISCORD_TOKEN, optional RNK_DATA_DIR
-  tests/test_rnk.py # 79 offline tests, no token/network needed
+  tests/test_rnk.py # 103 offline tests, no token/network needed
   data/             # created at runtime: per-guild JSON + saved icons
 ```
 
@@ -64,8 +64,10 @@ rnk-discord-bot/
 | Manage Server (bot permission) | Change the server icon |
 | Create Instant Invite | Partner-server invite link in legacy welcome DMs |
 | Send Messages + Read Message History in log channel | Log / announce posts |
-| Manage Server for admins (or server owner, or `/dmadminrole`) | DM + network settings |
-| Owner OR Manage Server | Mass-DM broadcasts (`/dmall`) — stricter than other DM commands |
+
+## Who can use rnk
+
+**Only two people can use any rnk command** (slash or `,` prefix): the bot owner, user ID `763299524789141525`, and the owner of the server the bot is in. Nobody else — not Manage Server holders, not staff, not the `/dmadminrole` role. Anyone else who tries a command (or presses a button in the `/dmsetup` / broadcast confirm flows) gets a short ephemeral "Not allowed" reply and nothing happens. The welcome-DM engine itself (join/role events, icon rotation) keeps running in the background — this lock is only about who can run commands.
 
 **Manage Roles is NOT needed** — rnk never assigns roles; it only reads them to decide who gets a DM.
 
@@ -102,13 +104,13 @@ Link two servers so they act as one network: post an announcement in both at onc
 
 | Command | What it does | Who can use it |
 |---|---|---|
-| `/network link <invite link or server ID>` | Link this server to a partner server — paste an invite link (e.g. `https://discord.gg/room`) or a server ID (bot must be in both) | Manage Server |
-| `/network unlink` | Remove the link | Manage Server |
-| `/network status` | Title = network name; partner, announce channel | Anyone |
-| `/network name <name>` | Custom network name — or `clear` to reset | Manage Server |
-| `/network channel [#channel]` | Set/clear the announce channel | Manage Server |
-| `/network announce <message> [#channel]` | Post in this server + the partner server | Manage Server |
-| `/network sharedroles on\|off` | Share the DM-eligible role list across linked servers, matched by role NAME (default off; templates stay per-server) | DM admin |
+| `/network link <invite link or server ID>` | Link this server to a partner server — paste an invite link (e.g. `https://discord.gg/room`) or a server ID (bot must be in both) | Bot owner + server owner |
+| `/network unlink` | Remove the link | Bot owner + server owner |
+| `/network status` | Title = network name; partner, announce channel | Bot owner + server owner |
+| `/network name <name>` | Custom network name — or `clear` to reset | Bot owner + server owner |
+| `/network channel [#channel]` | Set/clear the announce channel | Bot owner + server owner |
+| `/network announce <message> [#channel]` | Post in this server + the partner server | Bot owner + server owner |
+| `/network sharedroles on\|off` | Share the DM-eligible role list across linked servers, matched by role NAME (default off; templates stay per-server) | Bot owner + server owner |
 
 ## Join DMs (legacy)
 
@@ -146,7 +148,7 @@ There's also a **"Set network name"** button in the same setup flow.
 
 **DM footer:** `You're receiving this because you joined {server} and selected a role.` — or your custom footer via `/dmfooter <text>`.
 
-**Quick commands** (slash + `,` prefix, DM admin = server owner, Manage Server, or `/dmadminrole` role):
+**Quick commands** (slash + `,` prefix — all of them need the bot owner or the server owner):
 
 | Command | What it does |
 |---|---|
@@ -160,7 +162,7 @@ There's also a **"Set network name"** button in the same setup flow.
 | `/dmpause` / `/dmresume` | Turn the whole DM system off/on, config kept |
 | `/dmdata forget @user` | Delete that user's sent + pending records in this server (they can get a DM again) |
 | `/dmconfig` | Config summary: roles + priority, timeout, log channel, paused, default template |
-| `/dmadminrole [@role]` | Who can run DM commands (empty = Manage Server) |
+| `/dmadminrole [@role]` | Set the DM admin role — note: it no longer grants command access on its own (empty = clear) |
 | `/dmfooter [text]` | Custom DM footer (empty = default) |
 
 ## Mass DM / broadcast (`/dmall`)
@@ -176,7 +178,7 @@ There's also a **"Set network name"** button in the same setup flow.
 - **Limits:** cap **500 members** per broadcast (split by role if more). Defaults: batch **10**, delay **60s** between batches, ~**2s** between sends inside a batch. `batch_size` 1–25, `delay_seconds` 30–300. On 429, the queue respects `retry_after` and pauses.
 - **Progress:** live summary per batch in the log channel (sent / failed / remaining, batch X of Y), plus a final summary — not one message per user.
 - **Controls:** `/dmallstatus` (progress), `/dmallcancel` (cancels it; sent records kept), `/dmallresume` (resumes the same broadcast from where it stopped — already-sent members are never re-DM'd, via stored broadcast ID + sent user IDs).
-- **Who:** server owner **or** Manage Server only — stricter than the other DM commands. Prefix: `,dmall <message>`, `,dmall status`, `,dmall cancel`, `,dmall resume`.
+- **Who:** bot owner **or** server owner only — same as every other rnk command. Prefix: `,dmall <message>`, `,dmall status`, `,dmall cancel`, `,dmall resume`.
 
 ## JSON file format (`data/<guild_id>.json`)
 
@@ -215,23 +217,23 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 
 | Command | What it does | Who can use it |
 |---|---|---|
-| `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Manage Server for changes; anyone for list/status/help |
-| `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network | Manage Server / DM admin for sharedroles |
-| `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Manage Server for changes |
-| `/dmsetup` | Role-gated DM setup flow (roles, required roles, priority, templates, timeout, log channel, network name, preview) | DM admin |
-| `/dmroles add` / `remove` / `list` | Eligible roles | DM admin |
-| `/dmrequired add` / `remove` / `list` | Required roles (member needs ALL of them) | DM admin |
-| `/dmtemplate [@role] <message>` | Set a template | DM admin |
-| `/dmpriority [order]` | Priority order | DM admin |
-| `/dmtest @user` | Test DM | DM admin |
-| `/dmstats` | Last-7-days counts | DM admin |
-| `/dmpause` / `/dmresume` | Pause / resume DMs | DM admin |
-| `/dmdata forget @user` | Delete sent + pending records | DM admin |
-| `/dmconfig` | Config summary | DM admin |
-| `/dmadminrole [@role]` | DM admin role | DM admin |
-| `/dmfooter [text]` | Custom DM footer | DM admin |
-| `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first) | Owner or Manage Server |
-| `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls | Owner or Manage Server |
+| `/icon add` / `list` / `remove` / `set` / `start` / `interval` / `mode` / `stop` / `status` / `logchannel` / `help` | Icon rotation (see above) | Bot owner + server owner |
+| `/network link` / `unlink` / `status` / `name` / `channel` / `announce` / `sharedroles` | Two-server network | Bot owner + server owner |
+| `/welcome dm set` / `show` / `preview` / `enable` / `disable` / `test` / `clear` | Legacy welcome DMs | Bot owner + server owner |
+| `/dmsetup` | Role-gated DM setup flow (roles, required roles, priority, templates, timeout, log channel, network name, preview) | Bot owner + server owner |
+| `/dmroles add` / `remove` / `list` | Eligible roles | Bot owner + server owner |
+| `/dmrequired add` / `remove` / `list` | Required roles (member needs ALL of them) | Bot owner + server owner |
+| `/dmtemplate [@role] <message>` | Set a template | Bot owner + server owner |
+| `/dmpriority [order]` | Priority order | Bot owner + server owner |
+| `/dmtest @user` | Test DM | Bot owner + server owner |
+| `/dmstats` | Last-7-days counts | Bot owner + server owner |
+| `/dmpause` / `/dmresume` | Pause / resume DMs | Bot owner + server owner |
+| `/dmdata forget @user` | Delete sent + pending records | Bot owner + server owner |
+| `/dmconfig` | Config summary | Bot owner + server owner |
+| `/dmadminrole [@role]` | DM admin role (no longer grants access on its own) | Bot owner + server owner |
+| `/dmfooter [text]` | Custom DM footer | Bot owner + server owner |
+| `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first) | Bot owner + server owner |
+| `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls | Bot owner + server owner |
 
 Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …).
 

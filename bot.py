@@ -52,6 +52,8 @@ MAX_ICON_BYTES = 10 * 1024 * 1024   # 10 MB per upload
 ICON_SIZE = 1024          # Discord icons are square, 1024x1024 is ideal
 MAX_ICONS_PER_GUILD = 50
 
+OWNER_ID = 763299524789141525  # Elijah - the only user ID allowed to use rnk besides a server's owner
+
 DATA_DIR = Path(os.getenv("RNK_DATA_DIR", "data"))
 ICONS_DIR = DATA_DIR / "icons"
 
@@ -141,6 +143,24 @@ def _rgba_to_gif_frame(frame: Image.Image, reserve_transparency: bool) -> Image.
     p.paste(255, mask=mask)
     p.info["transparency"] = 255
     return p
+
+
+NOT_AUTHORIZED_MSG = "Only the bot owner and the server owner can use rnk."
+
+
+def is_authorized(user, guild) -> bool:
+    """True only for Elijah (OWNER_ID) or the guild's owner.
+    guild may be None (DM context) - then only the owner ID passes.
+    Manage Server, staff roles and the /dmadminrole role do NOT grant
+    access on their own."""
+    if user is None:
+        return False
+    if int(getattr(user, "id", 0)) == OWNER_ID:
+        return True
+    if guild is None:
+        return False
+    owner_id = getattr(guild, "owner_id", None)
+    return owner_id is not None and int(getattr(user, "id", 0)) == int(owner_id)
 
 
 def process_image(data: bytes, filename: str) -> tuple[bytes, str]:
@@ -665,7 +685,7 @@ def default_dm_state() -> dict:
         "templates": {},              # str(role_id) -> template; "default" key optional
         "pending_timeout_hours": DM_DEFAULT_TIMEOUT_HOURS,
         "log_channel_id": None,       # None = fall back to top-level log_channel_id
-        "admin_role_id": None,        # None = Manage Server (or server owner)
+        "admin_role_id": None,        # None = unset; no longer grants access on its own
         "custom_footer": None,        # None = default_dm_footer(server)
         "shared_roles": False,        # /network sharedroles on/off (default off)
         "sent": {},                   # str(user_id) -> {"at": ISO, "role_id": int|None}
@@ -751,6 +771,44 @@ intents.members = True  # Server Members intent — needed for on_member_join
 intents.message_content = True
 client = commands.Bot(command_prefix=",", intents=intents, help_command=None)
 tree = client.tree
+
+
+def _slash_authorized():
+    """Per-command slash check (defense in depth - the tree's global
+    interaction_check below already gates every / command)."""
+    async def predicate(interaction: discord.Interaction):
+        return is_authorized(interaction.user, interaction.guild)
+    return app_commands.check(predicate)
+
+
+async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
+    """Global slash gate: EVERY / command goes through here first.
+    discord.py stays silent when this returns False, so the denial
+    embed is sent here (except for autocomplete, which can't take a
+    message - it just gets no completions)."""
+    if is_authorized(interaction.user, interaction.guild):
+        return True
+    if getattr(interaction, "type", None) is not discord.InteractionType.autocomplete:
+        try:
+            await interaction.response.send_message(
+                embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
+                ephemeral=True)
+        except discord.DiscordException:
+            pass
+    return False
+
+
+tree.interaction_check = _tree_interaction_check
+
+
+async def _prefix_global_check(ctx: commands.Context) -> bool:
+    """Global "," prefix gate: every prefix command goes through here.
+    A False result raises CheckFailure, which on_command_error turns
+    into the denial embed."""
+    return is_authorized(ctx.author, ctx.guild)
+
+
+client.add_check(_prefix_global_check)
 icon = app_commands.Group(name="icon", description="Rotate your server icon automatically")
 
 
@@ -907,7 +965,7 @@ async def _log_change(guild: discord.Guild, state: dict, text: str) -> None:
 @icon.command(name="add", description="Save an image to the icon rotation")
 @app_commands.describe(image="PNG, JPG or GIF image (max 10 MB)",
                        name="Optional name for this icon")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_add(interaction: discord.Interaction, image: discord.Attachment, name: str = None):
     await interaction.response.defer(ephemeral=True)
     state = _state(interaction)
@@ -955,6 +1013,7 @@ async def icon_add(interaction: discord.Interaction, image: discord.Attachment, 
 
 
 @icon.command(name="list", description="Show all saved icons")
+@_slash_authorized()
 async def icon_list(interaction: discord.Interaction):
     state = _state(interaction)
     if not state["icons"]:
@@ -978,7 +1037,7 @@ async def icon_list(interaction: discord.Interaction):
 
 @icon.command(name="remove", description="Remove a saved icon")
 @app_commands.describe(name="Name of the icon to remove")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_remove(interaction: discord.Interaction, name: str):
     state = _state(interaction)
     names = [i["name"] for i in state["icons"]]
@@ -1008,7 +1067,7 @@ async def icon_remove(interaction: discord.Interaction, name: str):
 
 @icon.command(name="set", description="Change the server icon right now")
 @app_commands.describe(name="Name of the icon to use now")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_set(interaction: discord.Interaction, name: str):
     await interaction.response.defer(ephemeral=True)
     state = _state(interaction)
@@ -1045,7 +1104,7 @@ async def icon_set(interaction: discord.Interaction, name: str):
 @icon.command(name="start", description="Start rotating the icon every X minutes")
 @app_commands.describe(minutes=f"Minutes between changes ({MIN_INTERVAL}–{MAX_INTERVAL})",
                        mode="order = 1,2,3… / random = shuffle, never repeats")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_start(interaction: discord.Interaction, minutes: int,
                      mode: str = "order"):
     try:
@@ -1077,7 +1136,7 @@ async def icon_start(interaction: discord.Interaction, minutes: int,
 
 @icon.command(name="interval", description="Change the rotation interval while running")
 @app_commands.describe(minutes=f"New interval in minutes ({MIN_INTERVAL}–{MAX_INTERVAL})")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_interval(interaction: discord.Interaction, minutes: int):
     try:
         minutes = validate_interval(minutes)
@@ -1097,7 +1156,7 @@ async def icon_interval(interaction: discord.Interaction, minutes: int):
 
 @icon.command(name="mode", description="Change rotation mode: order or random")
 @app_commands.describe(mode="order = 1,2,3… / random = shuffle, never repeats")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_mode(interaction: discord.Interaction, mode: str):
     try:
         mode = validate_mode(mode)
@@ -1114,7 +1173,7 @@ async def icon_mode(interaction: discord.Interaction, mode: str):
 
 
 @icon.command(name="stop", description="Stop rotating the icon")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_stop(interaction: discord.Interaction):
     state = _state(interaction)
     state["running"] = False
@@ -1126,6 +1185,7 @@ async def icon_stop(interaction: discord.Interaction):
 
 
 @icon.command(name="status", description="Show rotation status")
+@_slash_authorized()
 async def icon_status(interaction: discord.Interaction):
     state = _state(interaction)
     current = "none yet"
@@ -1148,7 +1208,7 @@ async def icon_status(interaction: discord.Interaction):
 
 @icon.command(name="logchannel", description="Set a channel for icon-change notes (or turn it off)")
 @app_commands.describe(channel="Channel to post in — leave empty to turn logging off")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def icon_logchannel(interaction: discord.Interaction, channel: discord.TextChannel = None):
     state = _state(interaction)
     state["log_channel_id"] = channel.id if channel else None
@@ -1164,6 +1224,7 @@ async def icon_logchannel(interaction: discord.Interaction, channel: discord.Tex
 
 
 @icon.command(name="help", description="How to use rnk")
+@_slash_authorized()
 async def icon_help(interaction: discord.Interaction):
     await interaction.response.send_message(embed=rnk_info(
         "rnk — how to use it",
@@ -1180,7 +1241,7 @@ async def icon_help(interaction: discord.Interaction):
                 ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
-                 "Manage Server is needed to change settings. "
+                 "Only the bot owner and the server owner can use rnk. "
                  "Animated GIF icons need Boost Level 1.", False)]), ephemeral=True)
 
 
@@ -1273,7 +1334,7 @@ async def _make_partner_invite(partner_guild: discord.Guild):
 
 @network.command(name="link", description="Link this server to a partner server")
 @app_commands.describe(target="Invite link to the other server (e.g. https://discord.gg/room) or its server ID")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def network_link(interaction: discord.Interaction, target: str):
     try:
         partner_id = await resolve_network_target(target, interaction.guild_id)
@@ -1312,7 +1373,7 @@ async def network_link(interaction: discord.Interaction, target: str):
 
 
 @network.command(name="unlink", description="Remove the link to the partner server")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def network_unlink(interaction: discord.Interaction):
     state = _state(interaction)
     partner_id = state.get("partner_id")
@@ -1335,6 +1396,7 @@ async def network_unlink(interaction: discord.Interaction):
 
 
 @network.command(name="status", description="Show the linked partner and network name")
+@_slash_authorized()
 async def network_status(interaction: discord.Interaction):
     state = _state(interaction)
     partner_guild = _partner_guild(state)
@@ -1358,7 +1420,7 @@ async def network_status(interaction: discord.Interaction):
 
 @network.command(name="name", description='Set a custom network name, or "clear" to reset it')
 @app_commands.describe(name='Custom name, or the word "clear" to go back to the default')
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def network_name_cmd(interaction: discord.Interaction, name: str):
     state = _state(interaction)
     if name.strip().lower() == "clear":
@@ -1383,7 +1445,7 @@ async def network_name_cmd(interaction: discord.Interaction, name: str):
 
 @network.command(name="channel", description="Set the channel for network posts (no channel = clear it)")
 @app_commands.describe(channel="Channel network posts go to — leave empty to clear it")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def network_channel(interaction: discord.Interaction, channel: discord.TextChannel = None):
     state = _state(interaction)
     state["announce_channel_id"] = channel.id if channel else None
@@ -1403,7 +1465,7 @@ async def network_channel(interaction: discord.Interaction, channel: discord.Tex
 @network.command(name="announce", description="Post a message here and in the partner server")
 @app_commands.describe(message="The message to post in both servers",
                        channel="Channel to post in here — defaults to this channel")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def network_announce(interaction: discord.Interaction, message: str,
                            channel: discord.TextChannel = None):
     await interaction.response.defer(ephemeral=True)
@@ -1471,7 +1533,7 @@ def _render_for(interaction: discord.Interaction, template: str, partner_name):
 
 @welcome_dm.command(name="set", description="Save a custom welcome DM (max 1500 characters)")
 @app_commands.describe(message="The DM text. Placeholders: {user} {name} {server} {members} {partner}")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def welcome_dm_set(interaction: discord.Interaction, message: str):
     try:
         warning = validate_welcome_message(message)
@@ -1492,6 +1554,7 @@ async def welcome_dm_set(interaction: discord.Interaction, message: str):
 
 
 @welcome_dm.command(name="show", description="Show the current welcome DM and whether it's on")
+@_slash_authorized()
 async def welcome_dm_show(interaction: discord.Interaction):
     state, _partner, template = _welcome_context(interaction)
     custom = state.get("welcome_dm_message") is not None
@@ -1504,6 +1567,7 @@ async def welcome_dm_show(interaction: discord.Interaction):
 
 
 @welcome_dm.command(name="preview", description="Preview the welcome DM rendered for you")
+@_slash_authorized()
 async def welcome_dm_preview(interaction: discord.Interaction):
     _state_, partner_name, template = _welcome_context(interaction)
     rendered = _render_for(interaction, template, partner_name)
@@ -1514,7 +1578,7 @@ async def welcome_dm_preview(interaction: discord.Interaction):
 
 
 @welcome_dm.command(name="enable", description="Turn welcome DMs on")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def welcome_dm_enable(interaction: discord.Interaction):
     state = _state(interaction)
     state["welcome_dm_enabled"] = True
@@ -1526,7 +1590,7 @@ async def welcome_dm_enable(interaction: discord.Interaction):
 
 
 @welcome_dm.command(name="disable", description="Turn welcome DMs off")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def welcome_dm_disable(interaction: discord.Interaction):
     state = _state(interaction)
     state["welcome_dm_enabled"] = False
@@ -1537,6 +1601,7 @@ async def welcome_dm_disable(interaction: discord.Interaction):
 
 
 @welcome_dm.command(name="test", description="Send the welcome DM to yourself only")
+@_slash_authorized()
 async def welcome_dm_test(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     _state_, partner_name, template = _welcome_context(interaction)
@@ -1564,7 +1629,7 @@ async def welcome_dm_test(interaction: discord.Interaction):
 
 
 @welcome_dm.command(name="clear", description="Reset the welcome DM back to the default message")
-@app_commands.checks.has_permissions(manage_guild=True)
+@_slash_authorized()
 async def welcome_dm_clear(interaction: discord.Interaction):
     state = _state(interaction)
     state["welcome_dm_message"] = None
@@ -1588,20 +1653,10 @@ _dm_worker_started = False
 
 
 def _is_dm_admin(member, guild, state) -> bool:
-    """Server owner, Manage Server, or the configured admin role."""
-    if member is None or guild is None:
-        return False
-    if getattr(guild, "owner_id", None) == member.id:
-        return True
-    perms = getattr(member, "guild_permissions", None)
-    if perms is not None and getattr(perms, "manage_guild", False):
-        return True
-    dm = dm_state(state)
-    admin_role_id = dm.get("admin_role_id")
-    if admin_role_id:
-        return any(int(getattr(r, "id", 0)) == int(admin_role_id)
-                   for r in getattr(member, "roles", []))
-    return False
+    """Only the bot owner or the server owner. The old Manage Server /
+    configured admin role no longer grants access on their own.
+    `state` is kept for call compatibility (unused)."""
+    return is_authorized(member, guild)
 
 
 def _dm_log_channel_id(state: dict):
@@ -1958,8 +2013,11 @@ async def on_message(message: discord.Message):
 
 # ------------------------------------------------- role-gated DMs: admin --
 # Slash + "," prefix commands, setup flow, and mass-DM broadcasts.
-# Admin = server owner OR Manage Server OR configured admin role
-# (/dmadminrole). Broadcasts are stricter: owner OR Manage Server only.
+# Who can use them: ONLY the bot owner (OWNER_ID) or the server owner.
+# Manage Server, staff roles and the /dmadminrole role no longer grant
+# access on their own. The tree's global interaction_check + the bot's
+# global prefix check enforce this on every command; the per-command
+# checks below are defense in depth.
 
 def _slash_dm_admin():
     async def predicate(interaction: discord.Interaction):
@@ -1979,12 +2037,8 @@ def _prefix_dm_admin():
 
 
 def _is_broadcast_admin(member, guild) -> bool:
-    if member is None or guild is None:
-        return False
-    if getattr(guild, "owner_id", None) == member.id:
-        return True
-    perms = getattr(member, "guild_permissions", None)
-    return bool(perms and getattr(perms, "manage_guild", False))
+    """Only the bot owner or the server owner - same as every other command."""
+    return is_authorized(member, guild)
 
 
 def _slash_broadcast_admin():
@@ -2014,7 +2068,7 @@ def _dm_config_lines(guild, state) -> list:
         f"Priority: first listed = highest priority",
         f"Timeout: {dm.get('pending_timeout_hours')}h",
         f"Log channel: <#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "Log channel: not set (falls back to icon log channel)",
-        f"Admin role: <@&{dm.get('admin_role_id')}>" if dm.get("admin_role_id") else "Admin role: Manage Server (default)",
+        f"Admin role: <@&{dm.get('admin_role_id')}> (set, but it no longer grants command access)" if dm.get("admin_role_id") else "Admin role: not set (only the bot owner + server owner can use rnk)",
         f"Shared roles (network): {'on' if dm.get('shared_roles') else 'off'}",
         f"Footer: {dm.get('custom_footer') or 'default'}",
         f"Default template: {default_tpl[:200]}",
@@ -2041,6 +2095,14 @@ class _TextModal(discord.ui.Modal):
         self.add_item(self.input)
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not is_authorized(interaction.user, interaction.guild):
+            try:
+                await interaction.response.send_message(
+                    embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
+                    ephemeral=True)
+            except discord.DiscordException:
+                pass
+            return
         await self._on_submit(interaction, self.input.value)
 
 
@@ -2057,10 +2119,34 @@ class _TemplateModal(discord.ui.Modal):
         self.add_item(self.msg_input)
 
     async def on_submit(self, interaction: discord.Interaction):
+        if not is_authorized(interaction.user, interaction.guild):
+            try:
+                await interaction.response.send_message(
+                    embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
+                    ephemeral=True)
+            except discord.DiscordException:
+                pass
+            return
         await self._on_submit(interaction, self.role_input.value, self.msg_input.value)
 
 
-class DmSetupView(discord.ui.View):
+class _AuthorizedView(discord.ui.View):
+    """Base view: only the bot owner or the server owner may use it."""
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Only the bot owner or the server owner may press these buttons/selects."""
+        if is_authorized(interaction.user, interaction.guild):
+            return True
+        try:
+            await interaction.response.send_message(
+                embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
+                ephemeral=True)
+        except discord.DiscordException:
+            pass
+        return False
+
+
+class DmSetupView(_AuthorizedView):
     """Interactive /dmsetup flow. 5-minute timeout, ephemeral replies.
     Steps: (1) pick eligible roles, (1b) required roles (AND gate),
     (2) priority, (3) templates, (4) timeout, (5) log channel,
@@ -2238,7 +2324,7 @@ class DmSetupView(discord.ui.View):
         await interaction.response.send_message(embed=embed, view=DmConfirmView(guild), ephemeral=True)
 
 
-class DmConfirmView(discord.ui.View):
+class DmConfirmView(_AuthorizedView):
     def __init__(self, guild):
         super().__init__(timeout=300)
         self.guild = guild
@@ -2316,6 +2402,7 @@ async def dmroles_remove_slash(interaction: discord.Interaction, role: discord.R
 
 
 @dmroles_group.command(name="list", description="List DM-eligible roles in priority order")
+@_slash_dm_admin()
 async def dmroles_list_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
     dm = dm_state(state)
@@ -2407,6 +2494,7 @@ async def dmrequired_remove_slash(interaction: discord.Interaction, role: discor
 
 
 @dmrequired_group.command(name="list", description="List required roles — the member must have ALL of them")
+@_slash_dm_admin()
 async def dmrequired_list_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
     dm = dm_state(state)
@@ -2692,14 +2780,15 @@ async def dmconfig_prefix(ctx: commands.Context):
 
 # ------------------------------------------------------ slash: dmadminrole -
 
-@tree.command(name="dmadminrole", description="Set the admin role for DM commands (empty = Manage Server)")
-@app_commands.describe(role="Role that can run DM commands — leave empty to reset to Manage Server")
+@tree.command(name="dmadminrole", description="Set the DM admin role - it no longer grants command access on its own (empty = clear)")
+@app_commands.describe(role="DM admin role - leave empty to clear it. Note: it does not grant command access by itself")
 @_slash_dm_admin()
 async def dmadminrole_slash(interaction: discord.Interaction, role: discord.Role = None):
     state = load_state(interaction.guild_id)
     dm_state(state)["admin_role_id"] = int(role.id) if role else None
     save_state(interaction.guild_id, state)
-    msg = f"DM admin role is now {role.mention}." if role else "DM admin role cleared — Manage Server (or server owner) again."
+    msg = (f"DM admin role is now {role.mention}. (It no longer grants command access on its own - only the bot owner and server owner can use rnk.)"
+           if role else "DM admin role cleared. (Only the bot owner and server owner can use rnk.)")
     await interaction.response.send_message(embed=rnk_success("Admin role updated", msg, user=interaction.user), ephemeral=True)
 
 
@@ -2709,7 +2798,7 @@ async def dmadminrole_prefix(ctx: commands.Context, role: discord.Role = None):
     state = load_state(ctx.guild.id)
     dm_state(state)["admin_role_id"] = int(role.id) if role else None
     save_state(ctx.guild.id, state)
-    await ctx.send(embed=rnk_success("Admin role updated", f"DM admin role is now {role.mention}." if role else "DM admin role cleared — Manage Server again.", user=ctx.author))
+    await ctx.send(embed=rnk_success("Admin role updated", f"DM admin role is now {role.mention}. (It no longer grants access on its own.)" if role else "DM admin role cleared. (Only the bot owner and server owner can use rnk.)", user=ctx.author))
 
 
 # ---------------------------------------------------------- slash: dmfooter -
@@ -2801,7 +2890,7 @@ async def network_sharedroles_prefix(ctx: commands.Context, mode: str = "off"):
 
 
 # ------------------------------------------------- mass DM / broadcast ----
-# Owner OR Manage Server only. Slow by design: batches of 10, 60s
+# Bot owner OR server owner only. Slow by design: batches of 10, 60s
 # between batches, ~2s between sends inside a batch. Mass DMs are
 # the fastest way to get a bot flagged by Discord — use sparingly,
 # only to members who expect it, and keep batches slow.
@@ -2897,7 +2986,7 @@ def _latest_broadcast(state):
     return broadcasts[max(broadcasts, key=lambda k: int(str(k).replace("bc", "") or 0))]
 
 
-class BroadcastConfirmView(discord.ui.View):
+class BroadcastConfirmView(_AuthorizedView):
     def __init__(self, guild, message, role, batch_size, delay_seconds, targets, skipped, author):
         super().__init__(timeout=300)
         self.guild, self.message, self.role = guild, message, role
@@ -3198,14 +3287,16 @@ async def on_ready():
 
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.MissingPermissions):
-        msg = "You need the **Manage Server** permission to do that."
+    title = "Something went wrong"
+    if isinstance(error, app_commands.CheckFailure):
+        title = "Not allowed"
+        msg = NOT_AUTHORIZED_MSG
     elif isinstance(error, app_commands.CommandOnCooldown):
         msg = "Slow down — try again in a moment."
     else:
         log.exception("Command error: %s", error)
         msg = "Something went wrong. Try again."
-    embed = rnk_error("Something went wrong", msg, user=interaction.user)
+    embed = rnk_error(title, msg, user=interaction.user)
     try:
         if interaction.response.is_done():
             await interaction.followup.send(embed=embed, ephemeral=True)
@@ -3234,7 +3325,7 @@ async def help_prefix(ctx: commands.Context):
                 ("Mass DMs", "`/dmall <message>` — confirm first, batches of 10, 60s apart", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
-                 "Manage Server is needed to change settings. "
+                 "Only the bot owner and the server owner can use rnk. "
                  "Animated GIF icons need Boost Level 1.", False)]))
 
 
@@ -3251,7 +3342,7 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
             pass
         return
     if isinstance(error, commands.CheckFailure):
-        msg = "You need the **Manage Server** permission (or the configured DM admin role) to do that."
+        msg = NOT_AUTHORIZED_MSG
     elif isinstance(error, commands.BadArgument):
         msg = "I couldn't read that argument — check the role/user you mentioned."
     elif isinstance(error, commands.MissingRequiredArgument):

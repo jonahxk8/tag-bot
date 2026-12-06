@@ -937,3 +937,164 @@ def test_broadcast_progress_and_sanitize():
 def test_broadcast_warning_text():
     assert "flagged" in bot.BROADCAST_WARNING
     assert "sparingly" in bot.BROADCAST_WARNING
+
+
+# ------------------------------------------------------------ authorization
+# Only Elijah (OWNER_ID) or the guild's owner may use rnk commands.
+
+OWNER = 763299524789141525
+
+
+def _fake_user(uid):
+    import types
+    return types.SimpleNamespace(id=uid)
+
+
+def _fake_guild(owner_id):
+    import types
+    return types.SimpleNamespace(id=999, owner_id=owner_id)
+
+
+def _fake_member(uid, owner_id, manage_guild=False):
+    import types
+    return types.SimpleNamespace(
+        id=uid,
+        guild_permissions=types.SimpleNamespace(manage_guild=manage_guild),
+        roles=[])
+
+
+def test_owner_id_constant():
+    assert bot.OWNER_ID == 763299524789141525
+
+
+def test_is_authorized_owner_in_any_guild():
+    assert bot.is_authorized(_fake_user(OWNER), _fake_guild(111)) is True
+    assert bot.is_authorized(_fake_user(OWNER), _fake_guild(222)) is True
+
+
+def test_is_authorized_owner_with_no_guild():
+    assert bot.is_authorized(_fake_user(OWNER), None) is True
+
+
+def test_is_authorized_guild_owner_in_own_guild():
+    assert bot.is_authorized(_fake_user(111), _fake_guild(111)) is True
+
+
+def test_is_authorized_guild_owner_not_authorized_elsewhere():
+    assert bot.is_authorized(_fake_user(111), _fake_guild(222)) is False
+
+
+def test_is_authorized_random_member_denied():
+    assert bot.is_authorized(_fake_user(555), _fake_guild(111)) is False
+
+
+def test_is_authorized_manage_server_holder_denied():
+    # Manage Server alone grants nothing now — even with the permission.
+    member = _fake_member(555, 111, manage_guild=True)
+    assert bot.is_authorized(member, _fake_guild(111)) is False
+
+
+def test_is_authorized_no_user_or_no_guild_denied():
+    assert bot.is_authorized(None, _fake_guild(111)) is False
+    assert bot.is_authorized(_fake_user(555), None) is False
+
+
+def test_is_dm_admin_delegates_to_owner_check():
+    guild = _fake_guild(111)
+    assert bot._is_dm_admin(_fake_member(OWNER, 111), guild, {}) is True
+    assert bot._is_dm_admin(_fake_member(111, 111), guild, {}) is True
+    # Manage Server holder + configured admin role no longer pass.
+    assert bot._is_dm_admin(_fake_member(555, 111, manage_guild=True), guild,
+                            {"dm": {"admin_role_id": 777}}) is False
+
+
+def test_is_broadcast_admin_delegates_to_owner_check():
+    guild = _fake_guild(111)
+    assert bot._is_broadcast_admin(_fake_member(OWNER, 111), guild) is True
+    assert bot._is_broadcast_admin(_fake_member(111, 111), guild) is True
+    assert bot._is_broadcast_admin(_fake_member(555, 111, manage_guild=True), guild) is False
+
+
+class _FakeResponse:
+    def __init__(self):
+        self.sent = []
+
+    async def send_message(self, *args, **kwargs):
+        self.sent.append((args, kwargs))
+
+
+def _fake_interaction(user_id, owner_id, itype=None):
+    import discord
+    import types
+    return types.SimpleNamespace(
+        user=_fake_user(user_id),
+        guild=_fake_guild(owner_id),
+        type=itype or discord.InteractionType.application_command,
+        response=_FakeResponse())
+
+
+def test_tree_interaction_check_allows_owner_and_guild_owner():
+    import asyncio
+    import discord
+    assert bot.tree.interaction_check is bot._tree_interaction_check
+    assert asyncio.run(bot._tree_interaction_check(
+        _fake_interaction(OWNER, 111))) is True
+    assert asyncio.run(bot._tree_interaction_check(
+        _fake_interaction(111, 111))) is True
+
+
+def test_tree_interaction_check_denies_random_member_with_ephemeral_error():
+    import asyncio
+    import discord
+    it = _fake_interaction(555, 111)
+    assert asyncio.run(bot._tree_interaction_check(it)) is False
+    assert len(it.response.sent) == 1
+    _, kwargs = it.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "Only the bot owner and the server owner" in kwargs["embed"].description
+
+
+def test_tree_interaction_check_autocomplete_denies_silently():
+    import asyncio
+    import discord
+    it = _fake_interaction(555, 111, itype=discord.InteractionType.autocomplete)
+    assert asyncio.run(bot._tree_interaction_check(it)) is False
+    assert it.response.sent == []
+
+
+def test_prefix_global_check_registered_and_enforced():
+    import asyncio
+    import types
+    assert any(c is bot._prefix_global_check for c in bot.client._checks)
+    ctx_owner = types.SimpleNamespace(author=_fake_user(OWNER), guild=_fake_guild(111))
+    ctx_guild_owner = types.SimpleNamespace(author=_fake_user(111), guild=_fake_guild(111))
+    ctx_random = types.SimpleNamespace(author=_fake_user(555), guild=_fake_guild(111))
+    assert asyncio.run(bot._prefix_global_check(ctx_owner)) is True
+    assert asyncio.run(bot._prefix_global_check(ctx_guild_owner)) is True
+    assert asyncio.run(bot._prefix_global_check(ctx_random)) is False
+
+
+def test_every_slash_command_has_an_authorization_check():
+    import discord
+    from discord import app_commands
+    leaves = [c for c in bot.tree.walk_commands() if isinstance(c, app_commands.Command)]
+    assert leaves, "no slash commands found on the tree"
+    missing = [c.qualified_name for c in leaves if not c.checks]
+    assert missing == [], f"slash commands without an authorization check: {missing}"
+
+
+def test_setup_view_buttons_block_unauthorized_users():
+    import asyncio
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=111)
+    view = bot.DmSetupView(guild)
+    it_ok = _fake_interaction(OWNER, 111)
+    it_ok.guild = guild
+    assert asyncio.run(view.interaction_check(it_ok)) is True
+    it_no = _fake_interaction(555, 111)
+    it_no.guild = guild
+    assert asyncio.run(view.interaction_check(it_no)) is False
+    assert len(it_no.response.sent) == 1
+    _, kwargs = it_no.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "Only the bot owner and the server owner" in kwargs["embed"].description
