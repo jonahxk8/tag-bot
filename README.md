@@ -1,4 +1,6 @@
-# rnk — server icon rotator, network + welcome DMs
+# 🪄 — server icon rotator, network + welcome DMs
+
+> The bot's Discord name is **🪄** (formerly rnk). Commands (`/icon`, `/network`, `/dmsetup`, …), the repo (`tag-bot`), and the env vars (`DISCORD_TOKEN`, `RNK_DATA_DIR`) are unchanged — only the display name/footers say 🪄 now.
 
 A Discord bot that changes your server icon automatically, every X **minutes** — you pick the time. It can also link two servers into a network (post in both at once), DM each new member a custom welcome message, send **role-gated** welcome DMs (only when a member picks a role), and broadcast a DM to all members or one role.
 
@@ -6,16 +8,16 @@ A Discord bot that changes your server icon automatically, every X **minutes** �
 
 ## Assumptions
 
-- Bot name = **rnk**; library = **discord.py** (what the bot already uses).
-- **Option A pending queue is implemented, Option B onboarding event is not** — Discord exposes no reliable onboarding-complete event, so rnk queues a joiner and DMs them when an eligible role appears.
+- Bot name = **🪄**; library = **discord.py** (what the bot already uses).
+- **Option A pending queue is implemented, Option B onboarding event is not** — Discord exposes no reliable onboarding-complete event, so 🪄 queues a joiner and DMs them when an eligible role appears.
 - The existing `/welcome dm` message is the **default template** for the role-gated system.
 - Network mode = existing `/network link`; each server keeps its own templates, plus an optional shared-role-list toggle (`/network sharedroles`).
 
 ## Embeds — invisible / seamless
 
-Every reply rnk sends is an embed — no plain-text replies, no emoji spam. All embeds use colour **`#2B2D31`** (Discord's dark embed/channel background), so the left colour bar blends into dark mode and is effectively **invisible**. There is no bright bronze/green/red/amber bar anywhere. Success, error and warning are signalled **only in the title text** (e.g. "Saved" / "Error" / "Paused") and description, never in colour. The luxury look comes from clean titles, fields, thumbnails, footers and UTC timestamps.
+Every reply 🪄 sends is an embed — no plain-text replies, no emoji spam. All embeds use colour **`#2B2D31`** (Discord's dark embed/channel background), so the left colour bar blends into dark mode and is effectively **invisible**. There is no bright bronze/green/red/amber bar anywhere. Success, error and warning are signalled **only in the title text** (e.g. "Saved" / "Error" / "Paused") and description, never in colour. The luxury look comes from clean titles, fields, thumbnails, footers and UTC timestamps.
 
-Every embed goes through one shared helper in `bot.py` — `rnk_embed()` (plus `rnk_success` / `rnk_error` / `rnk_warning` / `rnk_info` / `rnk_status`, and `build_announce_embed` / `build_welcome_dm_embed`). All of them return colour `0x2B2D31`. Network announcements are embeds titled with the network name, footer `rnk network • from {server}`. Join DMs are embeds titled `Welcome to {server}`, with the server icon as thumbnail.
+Every embed goes through one shared helper in `bot.py` — `rnk_embed()` (plus `rnk_success` / `rnk_error` / `rnk_warning` / `rnk_info` / `rnk_status`, and `build_announce_embed` / `build_welcome_dm_embed`). All of them return colour `0x2B2D31`. Network announcements are embeds titled with the network name, footer `🪄 network • from {server}`. Join DMs are embeds titled `Welcome to {server}`, with the server icon as thumbnail.
 
 ## Project structure + dependencies
 
@@ -28,7 +30,7 @@ rnk-discord-bot/
   Procfile          # worker: python bot.py
   railway.json      # startCommand: python bot.py
   .env.example      # DISCORD_TOKEN, optional RNK_DATA_DIR
-  tests/test_rnk.py # 103 offline tests, no token/network needed
+  tests/test_rnk.py # 148 offline tests, no token/network needed
   data/             # created at runtime: per-guild JSON + saved icons
 ```
 
@@ -38,7 +40,7 @@ rnk-discord-bot/
 
 ### 1. Create the bot (5 min, in your phone browser)
 
-1. Go to [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** → name it `rnk` → Create.
+1. Go to [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** → name it `🪄` → Create.
 2. Left menu → **Bot** → **Reset Token** → copy the token. **Never share it.**
 3. Same page, scroll to **Privileged Gateway Intents** — turn **Server Members Intent ON** and **Message Content Intent ON**. (Members: welcome DMs need it. Message Content: the `,` prefix commands need it.)
 4. Left menu → **OAuth2 → URL Generator**:
@@ -49,9 +51,9 @@ rnk-discord-bot/
 ### 2. Host it on Railway (free tier works)
 
 1. Put this folder on GitHub (upload it from your phone via the GitHub app / site).
-2. In [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo** → pick the rnk repo.
+2. In [Railway](https://railway.app) → **New Project** → **Deploy from GitHub repo** → pick the tag-bot repo.
 3. Go to **Variables** → add `DISCORD_TOKEN` = the token from step 1.
-4. Railway auto-detects the Python app and runs `python bot.py` (see `railway.json` / `Procfile`). Wait for it to say "Logged in as rnk".
+4. Railway auto-detects the Python app and runs `python bot.py` (see `railway.json` / `Procfile`). Wait for it to say "Logged in as 🪄".
 
 > ⚠️ Railway's disk is ephemeral: if you redeploy, saved icons/settings in `data/` can be lost. Re-add your icons after a redeploy, or attach a Railway Volume mounted at `/app/data` to keep them.
 
@@ -65,11 +67,11 @@ rnk-discord-bot/
 | Create Instant Invite | Partner-server invite link in legacy welcome DMs |
 | Send Messages + Read Message History in log channel | Log / announce posts |
 
-## Who can use rnk
+## Who can use 🪄
 
-**Only two people can use any rnk command** (slash or `,` prefix): the bot owner, user ID `763299524789141525`, and the owner of the server the bot is in. Nobody else — not Manage Server holders, not staff, not the `/dmadminrole` role. Anyone else who tries a command (or presses a button in the `/dmsetup` / broadcast confirm flows) gets a short ephemeral "Not allowed" reply and nothing happens. The welcome-DM engine itself (join/role events, icon rotation) keeps running in the background — this lock is only about who can run commands.
+**Only two people can use any 🪄 command** (slash or `,` prefix): the bot owner, user ID `763299524789141525`, and the owner of the server the bot is in. Nobody else — not Manage Server holders, not staff, not the `/dmadminrole` role. Anyone else who tries a command (or presses a button in the `/dmsetup` / broadcast confirm flows) gets a short ephemeral "Not allowed" reply and nothing happens. The welcome-DM engine itself (join/role events, icon rotation) keeps running in the background — this lock is only about who can run commands.
 
-**Manage Roles is NOT needed** — rnk never assigns roles; it only reads them to decide who gets a DM.
+**Manage Roles is NOT needed** — 🪄 never assigns roles; it only reads them to decide who gets a DM.
 
 ## Use it — icons
 
@@ -89,11 +91,11 @@ Link two servers so they act as one network: post an announcement in both at onc
 
 ### Setup order
 
-1. **Invite rnk to both servers** with the URL from step 1 above.
+1. **Invite 🪄 to both servers** with the URL from step 1 above.
 2. **Make an invite link to the other server** (in /room: tap the server name → **Invite** — or just copy any `discord.gg/...` invite link for it). A server ID works too as a fallback (Developer Mode ON: Discord Settings → Advanced → Developer Mode. Then Server Settings → tap the server name → **Copy Server ID**).
 3. **In Fugazi**, run `/network link https://discord.gg/room` (paste the invite link — `discord.gg/room`, `discord.com/invite/room`, or just the code `room` all work). That's it — the link works both ways.
 4. **In each server**, run `/network channel #announcements` to pick where network posts land. If you skip this, partner posts go to that server's system channel, or the first channel the bot can send in.
-5. Set the network name: `/network name Fugazi × /room` — or use the **"Network name" button in `/dmsetup` step 3** (same setting, wherever you find it first). `/network name clear` resets to the default (`Fugazi × /room` — the two server names joined). The custom name is used everywhere: the `/network status` title, the announce embed title/footer, and the join-DM footer when linked (e.g. `rnk • Fugazi × /room`).
+5. Set the network name: `/network name Fugazi × /room` — or use the **"Network name" button in `/dmsetup` step 3** (same setting, wherever you find it first). `/network name clear` resets to the default (`Fugazi × /room` — the two server names joined). The custom name is used everywhere: the `/network status` title, the announce embed title/footer, and the join-DM footer when linked (e.g. `🪄 • Fugazi × /room`).
 6. Check it with `/network status` in either server.
 
 ### Use it
@@ -114,7 +116,7 @@ Link two servers so they act as one network: post an announcement in both at onc
 
 ## Join DMs (legacy)
 
-When someone joins, rnk can DM them a custom welcome message. **It's OFF by default.**
+When someone joins, 🪄 can DM them a custom welcome message. **It's OFF by default.**
 
 ```
 /welcome dm set message:yo {user} welcome to {server} — you're member #{members}. we run giveaways in {partner} too, tap in
@@ -143,7 +145,7 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 
 **Placeholders:** `{user}` `{name}` `{server}` `{members}` `{memberCount}` `{role}` `{joinedAt}` `{partner}` — plus the old `{name}`/`{members}`/`{partner}` still work.
 
-**DM footer:** `rnk • {server}` (or `rnk • {server} × {partner}` when linked, or `rnk • {network name}` if one is set) — or your custom footer via `/dmfooter <text>`. There is no "you're receiving this because..." line.
+**DM footer:** `🪄 • {server}` (or `🪄 • {server} × {partner}` when linked, or `🪄 • {network name}` if one is set) — or your custom footer via `/dmfooter <text>`. There is no "you're receiving this because..." line.
 
 **Quick commands** (slash + `,` prefix — all of them need the bot owner or the server owner):
 
@@ -177,7 +179,7 @@ Placeholders: `{user}` (mention), `{name}` (username), `{server}`, `{members}` (
 - **Limits:** cap **500 members** per broadcast (split by role if more). Defaults: batch **10**, delay **60s** between batches, ~**2s** between sends inside a batch. `batch_size` 1–25, `delay_seconds` 30–300. On 429, the queue respects `retry_after` and pauses.
 - **Progress:** live summary per batch in the log channel (sent / failed / remaining, batch X of Y), plus a final summary — not one message per user.
 - **Controls:** `/dmallstatus` (progress), `/dmallcancel` (cancels it; sent records kept), `/dmallresume` (resumes the same broadcast from where it stopped — already-sent members are never re-DM'd, via stored broadcast ID + sent user IDs).
-- **Who:** bot owner **or** server owner only — same as every other rnk command. Prefix: `,dmall <message>`, `,dmall status`, `,dmall cancel`, `,dmall resume`.
+- **Who:** bot owner **or** server owner only — same as every other 🪄 command. Prefix: `,dmall <message>`, `,dmall status`, `,dmall cancel`, `,dmall resume`.
 
 ## Two-person approval (dangerous actions)
 

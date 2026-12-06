@@ -1,5 +1,5 @@
 """
-rnk — simple server-icon rotator bot, with a two-server network,
+🪄 — simple server-icon rotator bot, with a two-server network,
 custom join DMs, role-gated welcome DMs and mass-DM broadcasts.
 
 Library: discord.py (discord.py>=2.3). Commands are BOTH slash
@@ -11,7 +11,7 @@ Developer Portal, see README). Message Content intent is also ON:
 it is needed for the "," prefix commands in guilds. DMs from the
 bot do not need it.
 
-ASSUMPTIONS (see README): bot name = rnk; library = discord.py;
+ASSUMPTIONS (see README): bot name = 🪄; library = discord.py;
 Option A pending queue is implemented, Option B onboarding event
 is NOT (Discord exposes no reliable onboarding-complete event);
 the existing /welcome dm message is the DEFAULT template for the
@@ -52,7 +52,7 @@ MAX_ICON_BYTES = 10 * 1024 * 1024   # 10 MB per upload
 ICON_SIZE = 1024          # Discord icons are square, 1024x1024 is ideal
 MAX_ICONS_PER_GUILD = 50
 
-OWNER_ID = 763299524789141525  # Elijah - the only user ID allowed to use rnk besides a server's owner
+OWNER_ID = 763299524789141525  # Elijah - the only user ID allowed to use 🪄 besides a server's owner
 
 DATA_DIR = Path(os.getenv("RNK_DATA_DIR", "data"))
 ICONS_DIR = DATA_DIR / "icons"
@@ -145,7 +145,7 @@ def _rgba_to_gif_frame(frame: Image.Image, reserve_transparency: bool) -> Image.
     return p
 
 
-NOT_AUTHORIZED_MSG = "Only the bot owner and the server owner can use rnk."
+NOT_AUTHORIZED_MSG = "Only the bot owner and the server owner can use 🪄."
 
 
 def is_authorized(user, guild) -> bool:
@@ -161,6 +161,63 @@ def is_authorized(user, guild) -> bool:
         return False
     owner_id = getattr(guild, "owner_id", None)
     return owner_id is not None and int(getattr(user, "id", 0)) == int(owner_id)
+
+
+# ------------------------------------------------------- log webhooks ------
+# Like Bleed: 🪄 creates its OWN webhook in the log channel, so the
+# admin never pastes a webhook URL anywhere. One webhook per log
+# channel, stored as {channel_id: {"id": int, "token": str}} in
+# state["log_webhooks"]. The token is never printed in any embed,
+# reply or log — only "active / not active" status is shown.
+
+LOG_WEBHOOK_NAME = "🪄"
+
+_denial_log_at: dict = {}  # (guild_id, user_id) -> datetime of last denial log
+
+
+def should_log_denial(guild_id: int, user_id: int, now: datetime = None) -> bool:
+    """Rate-limit for 'command denied' logs: at most one log line per
+    user per guild per minute, so a denied user can't spam the log."""
+    now = now or datetime.now(timezone.utc)
+    key = (int(guild_id), int(user_id))
+    last = _denial_log_at.get(key)
+    if last is not None and (now - last) < timedelta(minutes=1):
+        return False
+    _denial_log_at[key] = now
+    return True
+
+
+def _log_webhooks(state: dict) -> dict:
+    """{str(channel_id): {"id": int, "token": str}} — migration-safe."""
+    hooks = state.get("log_webhooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        state["log_webhooks"] = hooks
+    return hooks
+
+
+def _log_webhook_warned(state: dict) -> dict:
+    """{str(channel_id): True} — channels where the 'needs Manage
+    Webhooks' warning was already posted once."""
+    warned = state.get("log_webhook_warned")
+    if not isinstance(warned, dict):
+        warned = {}
+        state["log_webhook_warned"] = warned
+    return warned
+
+
+def describe_log_webhook(state: dict, channel_id=None) -> str:
+    """One-line status for /logwebhook status and /dmconfig. Never
+    includes a URL, ID or token."""
+    if not channel_id:
+        return "not set — set a log channel first"
+    hooks = _log_webhooks(state)
+    if str(channel_id) in hooks:
+        return "active — logs go through 🪄's own webhook in this channel"
+    warned = _log_webhook_warned(state)
+    if warned.get(str(channel_id)):
+        return "unavailable — 🪄 needs the Manage Webhooks permission in this channel"
+    return "not created yet — 🪄 will make its webhook on the next log"
 
 
 def process_image(data: bytes, filename: str) -> tuple[bytes, str]:
@@ -931,6 +988,14 @@ def default_state() -> dict:
         "mode": "order",
         "next_change": None,    # ISO timestamp or None
         "log_channel_id": None,
+        # Auto-created log webhooks, like Bleed: {str(channel_id):
+        # {"id": int, "token": str}} — created by 🪄 itself in the
+        # log channel, never pasted in by the admin. The token is
+        # never printed anywhere.
+        "log_webhooks": {},
+        # {str(channel_id): True} — channels where the "needs Manage
+        # Webhooks" warning was already posted once.
+        "log_webhook_warned": {},
         # Network (two linked servers, e.g. Fugazi + /room)
         "partner_id": None,          # other guild's ID, or None = not linked
         "network_name": None,        # custom name, or None = auto ("A × B")
@@ -1008,6 +1073,18 @@ async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
                 ephemeral=True)
         except discord.DiscordException:
             pass
+    # Log the denial (rate-limited: one line per user per minute).
+    try:
+        guild = interaction.guild
+        if guild is not None and should_log_denial(guild.id, interaction.user.id):
+            state = load_state(guild.id)
+            await send_log(guild, state, "Command denied",
+                           f"<@{interaction.user.id}> tried to use a command but isn't "
+                           "the bot owner or the server owner.",
+                           actor=interaction.user,
+                           channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    except Exception:
+        pass
     return False
 
 
@@ -1052,7 +1129,7 @@ def rnk_embed(title: str, description: str = "", colour: int = INVISIBLE, *,
 
     title: clean, no emoji spam (prefer none). description: short.
     fields: list of (name, value, inline) tuples for structured info.
-    user: the invoker — sets the footer 'rnk • Requested by {name}'
+    user: the invoker — sets the footer '🪄 • Requested by {name}'
     and, where appropriate, their avatar as the thumbnail.
     footer: overrides the default footer (e.g. network / DM embeds).
     Every embed gets a UTC timestamp."""
@@ -1064,9 +1141,9 @@ def rnk_embed(title: str, description: str = "", colour: int = INVISIBLE, *,
         embed.set_footer(text=footer)
     elif user is not None:
         name = getattr(user, "display_name", None) or getattr(user, "name", "you")
-        embed.set_footer(text=f"rnk • Requested by {name}")
+        embed.set_footer(text=f"🪄 • Requested by {name}")
     else:
-        embed.set_footer(text="rnk")
+        embed.set_footer(text="🪄")
     thumb = thumbnail
     if thumb is None and user is not None:
         try:
@@ -1108,7 +1185,7 @@ def build_announce_embed(network_name: str, message: str, from_server: str) -> d
     title, the message as description, network footer. No user footer —
     this is a broadcast, not a reply to one person."""
     return rnk_embed(network_name, message, INVISIBLE,
-                     footer=f"rnk network • from {from_server}")
+                     footer=f"🪄 network • from {from_server}")
 
 
 def build_welcome_dm_embed(server_name: str, rendered_text: str, partner_name,
@@ -1122,15 +1199,15 @@ def build_welcome_dm_embed(server_name: str, rendered_text: str, partner_name,
     explicit footer is a custom footer set via /dmfooter. With no
     custom footer, the footer is the network footer — the custom
     network name when one is set (network_name param), otherwise
-    "rnk • {server} [× {partner}]". There is no 'you're receiving
+    "🪄 • {server} [× {partner}]". There is no 'you're receiving
     this because...' explanation line."""
     if footer is None:
         if network_name:
-            footer = f"rnk • {network_name}"
+            footer = f"🪄 • {network_name}"
         elif partner_name:
-            footer = f"rnk • {server_name} × {partner_name}"
+            footer = f"🪄 • {server_name} × {partner_name}"
         else:
-            footer = f"rnk • {server_name}"
+            footer = f"🪄 • {server_name}"
     title = f"Welcome to {server_name}"
     if role_name:
         title += f" — {role_name}"
@@ -1153,23 +1230,180 @@ async def _apply_icon(guild: discord.Guild, state: dict, index: int) -> str:
     Raises FileNotFoundError / discord.Forbidden / discord.HTTPException."""
     entry = state["icons"][index]
     data = icon_path(guild.id, entry["file"]).read_bytes()  # may raise FileNotFoundError
-    await guild.edit(icon=data, reason="rnk rotation")
+    await guild.edit(icon=data, reason="🪄 rotation")
     state["current_index"] = index
     save_state(guild.id, state)
     return entry["name"]
 
 
-async def _log_change(guild: discord.Guild, state: dict, text: str) -> None:
-    channel_id = state.get("log_channel_id")
-    if not channel_id:
-        return
-    channel = guild.get_channel(channel_id)
-    if channel is None:
+def _actor_text(actor) -> str | None:
+    """'Name (<@id> • `id`)' for a log entry's By field, or None.
+    Accepts a user/member object or a bare user ID."""
+    if actor is None:
+        return None
+    uid = int(getattr(actor, "id", actor))
+    name = getattr(actor, "display_name", None) or getattr(actor, "name", None)
+    if name:
+        return f"<@{uid}> ({name}) • `{uid}`"
+    return f"<@{uid}> • `{uid}`"
+
+
+async def _bot_avatar_bytes():
+    """The bot's avatar as bytes for the log webhook, or None.
+    Never raises (no avatar / not logged in yet in tests)."""
+    try:
+        user = getattr(client, "user", None)
+        if user is None:
+            return None
+        avatar = getattr(user, "display_avatar", None)
+        if avatar is None:
+            return None
+        return await avatar.read()
+    except Exception:
+        return None
+
+
+async def _create_log_webhook(guild, state, channel):
+    """Create 🪄's own webhook in this log channel (name '🪄',
+    bot avatar if available) and store its id/token in state.
+    Returns the webhook, or None if creation failed (usually the
+    bot lacks Manage Webhooks in that channel). Never raises."""
+    try:
+        avatar = await _bot_avatar_bytes()
+        webhook = await channel.create_webhook(
+            name=LOG_WEBHOOK_NAME, avatar=avatar, reason="🪄 log webhook")
+    except discord.DiscordException:
+        return None
+    except Exception:
+        return None
+    try:
+        _log_webhooks(state)[str(channel.id)] = {
+            "id": int(webhook.id), "token": str(webhook.token)}
+        _log_webhook_warned(state).pop(str(channel.id), None)
+        save_state(guild.id, state)
+    except Exception:
+        pass
+    return webhook
+
+
+async def _delete_log_webhook(guild, state, channel_id):
+    """Delete the stored webhook for a channel (e.g. the log channel
+    changed) and drop it from state. Best-effort, never raises.
+    The caller saves state."""
+    hooks = _log_webhooks(state)
+    entry = hooks.pop(str(channel_id), None)
+    _log_webhook_warned(state).pop(str(channel_id), None)
+    if not entry:
         return
     try:
-        await channel.send(embed=rnk_info("Icon changed", text))
+        webhook = discord.Webhook.partial(
+            int(entry["id"]), str(entry["token"]), client=client)
+        await webhook.delete()
+    except Exception:
+        pass
+
+
+async def _send_via_log_webhook(guild, state, channel, embed) -> tuple[bool, str]:
+    """Try to send one log embed through the channel's webhook.
+    Returns (sent, reason): reason is 'sent', 'no_webhook' (creation
+    failed — usually no Manage Webhooks permission) or 'failed'.
+    A deleted webhook (404) is recreated once and retried. The
+    webhook token is never logged or printed."""
+    hooks = _log_webhooks(state)
+    entry = hooks.get(str(channel.id))
+    webhook = None
+    if entry:
+        try:
+            webhook = discord.Webhook.partial(
+                int(entry["id"]), str(entry["token"]), client=client)
+        except Exception:
+            webhook = None
+    if webhook is not None:
+        try:
+            await webhook.send(embed=embed)
+            return True, "sent"
+        except discord.NotFound:
+            webhook = None  # deleted in Discord — recreate below
+        except discord.DiscordException:
+            return False, "failed"
+        except Exception:
+            return False, "failed"
+    webhook = await _create_log_webhook(guild, state, channel)
+    if webhook is None:
+        return False, "no_webhook"
+    try:
+        await webhook.send(embed=embed)
+        return True, "sent"
     except discord.DiscordException:
-        pass  # log channel is best-effort, never crash rotation for it
+        return False, "failed"
+    except Exception:
+        return False, "failed"
+
+
+async def send_log(guild, state, title: str, description: str = "", *,
+                   actor=None, channel_id=None, colour: int = INVISIBLE) -> str:
+    """THE single log helper — every log event in 🪄 goes through
+    here. Prefers the channel's auto-created webhook; falls back to
+    a plain message in the log channel if there is no webhook yet
+    (creation failed) or the webhook send failed. If webhook
+    creation failed, the admin is told ONCE in the log channel that
+    🪄 needs Manage Webhooks there. Returns 'webhook', 'channel'
+    or 'none' (no log channel set / channel gone). Never raises.
+    Log entries carry who (actor), what, which server (footer) and
+    when (embed timestamp). Never log DM contents or webhook tokens."""
+    if guild is None or not channel_id:
+        return "none"
+    try:
+        channel = guild.get_channel(channel_id)
+    except Exception:
+        return "none"
+    if channel is None:
+        return "none"
+    fields = None
+    actor_text = _actor_text(actor)
+    if actor_text:
+        fields = [("By", actor_text, False)]
+    embed = rnk_embed(title, description, colour, fields=fields,
+                      footer=f"🪄 • {getattr(guild, 'name', 'server')}")
+    try:
+        sent, reason = await _send_via_log_webhook(guild, state, channel, embed)
+    except Exception:
+        sent, reason = False, "failed"
+    if sent:
+        return "webhook"
+    if reason == "no_webhook":
+        warned = _log_webhook_warned(state)
+        if not warned.get(str(channel_id)):
+            warned[str(channel_id)] = True
+            try:
+                save_state(guild.id, state)
+            except Exception:
+                pass
+            try:
+                await channel.send(embed=rnk_warning(
+                    "Webhook logging unavailable",
+                    f"I couldn't create a webhook in {channel.mention} — give me the "
+                    "**Manage Webhooks** permission there and I'll switch logs to a "
+                    "webhook (like Bleed). Until then, logs keep posting here as "
+                    "normal messages."))
+            except discord.DiscordException:
+                pass
+            except Exception:
+                pass
+    try:
+        await channel.send(embed=embed)
+        return "channel"
+    except discord.DiscordException:
+        return "none"
+    except Exception:
+        return "none"
+
+
+async def _log_change(guild: discord.Guild, state: dict, text: str, actor=None) -> None:
+    """Icon-change log (rotation + /icon set): webhook first, plain
+    channel message as fallback. Best-effort, never raises."""
+    await send_log(guild, state, "Icon changed", text, actor=actor,
+                   channel_id=state.get("log_channel_id"))
 
 
 # ------------------------------------------------------------------ /icon --
@@ -1222,6 +1456,9 @@ async def icon_add(interaction: discord.Interaction, image: discord.Attachment, 
     await interaction.followup.send(embed=rnk_success(
         "Icon saved", f"`{icon_name}` is in the rotation.",
         user=interaction.user, fields=fields), ephemeral=True)
+    await send_log(interaction.guild, state, "Icon added",
+                   f"`{icon_name}` saved ({ext}). {len(state['icons'])} icon(s) saved.",
+                   actor=interaction.user, channel_id=state.get("log_channel_id"))
 
 
 @icon.command(name="list", description="Show all saved icons")
@@ -1275,6 +1512,9 @@ async def icon_remove(interaction: discord.Interaction, name: str):
     await interaction.response.send_message(embed=rnk_success(
         "Icon removed", f"`{name}` is gone. {len(state['icons'])} icon(s) left.",
         user=interaction.user), ephemeral=True)
+    await send_log(interaction.guild, state, "Icon removed",
+                   f"`{name}` removed. {len(state['icons'])} icon(s) left.",
+                   actor=interaction.user, channel_id=state.get("log_channel_id"))
 
 
 @icon.command(name="set", description="Change the server icon right now")
@@ -1296,18 +1536,29 @@ async def icon_set(interaction: discord.Interaction, name: str):
             "Icon file missing",
             f"The file for `{name}` is missing — re-add it with `/icon add`.",
             user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, state, "Icon change failed",
+                       f"File for `{name}` is missing.", actor=interaction.user,
+                       channel_id=state.get("log_channel_id"))
         return
     except discord.Forbidden:
         await interaction.followup.send(embed=rnk_error(
             "Missing permission",
             "I can't change the icon — give me the **Manage Server** permission.",
             user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, state, "Icon change failed",
+                       "Missing Manage Server permission.", actor=interaction.user,
+                       channel_id=state.get("log_channel_id"))
         return
     except discord.HTTPException as e:
         await interaction.followup.send(embed=rnk_error(
             "Discord blocked that change", f"{e} — try again in a few minutes.",
             user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, state, "Icon change failed",
+                       f"Discord blocked the change ({e}).", actor=interaction.user,
+                       channel_id=state.get("log_channel_id"))
         return
+    await _log_change(interaction.guild, state,
+                      f"Server icon changed to `{name}`.", actor=interaction.user)
     await interaction.followup.send(embed=rnk_success(
         "Icon changed", f"Server icon is now `{name}`.",
         user=interaction.user), ephemeral=True)
@@ -1344,6 +1595,9 @@ async def icon_start(interaction: discord.Interaction, minutes: int,
         fields=[("Mode", mode, True),
                 ("Next change", f"<t:{int(datetime.fromisoformat(state['next_change']).timestamp())}:R>", True),
                 ("Icons", str(len(state["icons"])), True)]), ephemeral=True)
+    await send_log(interaction.guild, state, "Rotation started",
+                   f"Rotating every {minutes} minutes, mode **{mode}**.",
+                   actor=interaction.user, channel_id=state.get("log_channel_id"))
 
 
 @icon.command(name="interval", description="Change the rotation interval while running")
@@ -1364,6 +1618,9 @@ async def icon_interval(interaction: discord.Interaction, minutes: int):
     await interaction.response.send_message(embed=rnk_success(
         "Interval updated", f"Interval is now **{minutes} minutes**.",
         user=interaction.user), ephemeral=True)
+    await send_log(interaction.guild, state, "Interval updated",
+                   f"Rotation interval is now {minutes} minutes.",
+                   actor=interaction.user, channel_id=state.get("log_channel_id"))
 
 
 @icon.command(name="mode", description="Change rotation mode: order or random")
@@ -1382,6 +1639,9 @@ async def icon_mode(interaction: discord.Interaction, mode: str):
     await interaction.response.send_message(embed=rnk_success(
         "Mode updated", f"Rotation mode is now **{mode}**.",
         user=interaction.user), ephemeral=True)
+    await send_log(interaction.guild, state, "Mode updated",
+                   f"Rotation mode is now **{mode}**.",
+                   actor=interaction.user, channel_id=state.get("log_channel_id"))
 
 
 @icon.command(name="stop", description="Stop rotating the icon")
@@ -1394,6 +1654,9 @@ async def icon_stop(interaction: discord.Interaction):
     await interaction.response.send_message(embed=rnk_info(
         "Rotation stopped", "Your icons are still saved.",
         user=interaction.user), ephemeral=True)
+    await send_log(interaction.guild, state, "Rotation stopped",
+                   "Icon rotation stopped. Icons are still saved.",
+                   actor=interaction.user, channel_id=state.get("log_channel_id"))
 
 
 @icon.command(name="status", description="Show rotation status")
@@ -1408,7 +1671,7 @@ async def icon_status(interaction: discord.Interaction):
         ts = int(datetime.fromisoformat(state["next_change"]).timestamp())
         nxt = f"<t:{ts}:R>"
     await interaction.response.send_message(embed=rnk_status(
-        "rnk status", "",
+        "🪄 status", "",
         user=interaction.user,
         fields=[("Rotation", "on" if state["running"] else "off", True),
                 ("Interval", f"{state['interval_minutes']} minutes", True),
@@ -1423,11 +1686,28 @@ async def icon_status(interaction: discord.Interaction):
 @_slash_authorized()
 async def icon_logchannel(interaction: discord.Interaction, channel: discord.TextChannel = None):
     state = _state(interaction)
-    state["log_channel_id"] = channel.id if channel else None
+    old_id = state.get("log_channel_id")
+    new_id = channel.id if channel else None
+    if old_id and old_id != new_id:
+        # Old channel's webhook is orphaned — delete it.
+        await _delete_log_webhook(interaction.guild, state, old_id)
+    state["log_channel_id"] = new_id
     save_state(interaction.guild_id, state)
     if channel:
+        # send_log creates 🪄's own webhook in the new channel on
+        # the spot (like Bleed), or falls back to plain messages.
+        result = await send_log(interaction.guild, state, "Log channel set",
+                                f"Icon logs will go to {channel.mention}.",
+                                actor=interaction.user, channel_id=new_id)
+        if result == "webhook":
+            note = "Webhook logging is active — 🪄 made its own webhook in that channel."
+        elif result == "channel":
+            note = ("Posting as normal messages — 🪄 needs the Manage Webhooks "
+                    "permission in that channel for webhook logging.")
+        else:
+            note = "I couldn't post there — check I can send messages in that channel."
         await interaction.response.send_message(embed=rnk_success(
-            "Log channel set", f"I'll post icon changes in {channel.mention}.",
+            "Log channel set", f"I'll post icon changes in {channel.mention}. {note}",
             user=interaction.user), ephemeral=True)
     else:
         await interaction.response.send_message(embed=rnk_info(
@@ -1435,11 +1715,11 @@ async def icon_logchannel(interaction: discord.Interaction, channel: discord.Tex
             user=interaction.user), ephemeral=True)
 
 
-@icon.command(name="help", description="How to use rnk")
+@icon.command(name="help", description="How to use 🪄")
 @_slash_authorized()
 async def icon_help(interaction: discord.Interaction):
     await interaction.response.send_message(embed=rnk_info(
-        "rnk — how to use it",
+        "🪄 — how to use it",
         "Rotates your server icon, links two servers, and DMs new members.",
         user=interaction.user,
         fields=[("Icons", "`/icon add` — upload an image (PNG/JPG/GIF, max 10 MB)\n"
@@ -1452,13 +1732,132 @@ async def icon_help(interaction: discord.Interaction):
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
                  "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
                 ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
+                ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
+                 "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
-                 "Only the bot owner and the server owner can use rnk. "
+                 "Only the bot owner and the server owner can use 🪄. "
                  "Animated GIF icons need Boost Level 1.", False)]), ephemeral=True)
 
 
 tree.add_command(icon)
+
+# ---------------------------------------------------------- log webhook ----
+# No URL to paste: 🪄 creates its own webhook in the log channel
+# (like Bleed) the first time it logs there. /logwebhook only shows
+# status, tests it, or forces a fresh one.
+
+logwebhook_group = app_commands.Group(
+    name="logwebhook", description="Webhook logging — 🪄 makes its own webhook in the log channel")
+
+
+def _logwebhook_status_lines(guild, state) -> list:
+    """Status lines for /logwebhook status (slash + prefix)."""
+    dm_channel = _dm_log_channel_id(state)
+    icon_channel = state.get("log_channel_id")
+    channel_id = dm_channel or icon_channel
+    lines = []
+    if icon_channel:
+        ch = guild.get_channel(icon_channel) if guild else None
+        lines.append(f"Icon log channel: {ch.mention if ch else f'<#{icon_channel}>'} — "
+                     f"{describe_log_webhook(state, icon_channel)}")
+    else:
+        lines.append("Icon log channel: not set")
+    if dm_channel and dm_channel != icon_channel:
+        ch = guild.get_channel(dm_channel) if guild else None
+        lines.append(f"DM log channel: {ch.mention if ch else f'<#{dm_channel}>'} — "
+                     f"{describe_log_webhook(state, dm_channel)}")
+    if not channel_id:
+        lines.append("Set a log channel first — `/icon logchannel #channel` "
+                     "or /dmsetup → 3) Settings — and 🪄 makes its webhook automatically.")
+    else:
+        lines.append("No URL to paste: 🪄 creates the webhook itself. "
+                     "If it disappears in Discord, 🪄 recreates it on the next log.")
+    return lines
+
+
+@logwebhook_group.command(name="status", description="Show whether webhook logging is active in the log channel")
+@_slash_authorized()
+async def logwebhook_status_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    await interaction.response.send_message(embed=rnk_status(
+        "Log webhook", "\n".join(_logwebhook_status_lines(interaction.guild, state)),
+        user=interaction.user), ephemeral=True)
+
+
+@logwebhook_group.command(name="test", description="Send one test log through the auto-created webhook")
+@_slash_authorized()
+async def logwebhook_test_slash(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    state = load_state(interaction.guild_id)
+    channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
+    if not channel_id:
+        await interaction.followup.send(embed=rnk_error(
+            "No log channel",
+            "Set a log channel first — `/icon logchannel #channel` or /dmsetup → 3) Settings — "
+            "then 🪄 makes its webhook automatically.",
+            user=interaction.user), ephemeral=True)
+        return
+    result = await send_log(interaction.guild, state, "Log webhook test",
+                            "This is a test log — if you can see it, logging works.",
+                            actor=interaction.user, channel_id=channel_id)
+    if result == "webhook":
+        await interaction.followup.send(embed=rnk_success(
+            "Test sent via webhook",
+            "The test log went through 🪄's own webhook in the log channel.",
+            user=interaction.user), ephemeral=True)
+    elif result == "channel":
+        await interaction.followup.send(embed=rnk_warning(
+            "Test posted as a normal message",
+            "The webhook isn't available — 🪄 needs the **Manage Webhooks** "
+            "permission in the log channel. The test still posted as a plain message.",
+            user=interaction.user), ephemeral=True)
+    else:
+        await interaction.followup.send(embed=rnk_error(
+            "Test failed",
+            "I couldn't post in the log channel — check I can send messages there.",
+            user=interaction.user), ephemeral=True)
+
+
+@logwebhook_group.command(name="refresh", description="Delete 🪄's log webhook and make a fresh one")
+@_slash_authorized()
+async def logwebhook_refresh_slash(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    state = load_state(interaction.guild_id)
+    channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
+    if not channel_id:
+        await interaction.followup.send(embed=rnk_error(
+            "No log channel",
+            "Set a log channel first — `/icon logchannel #channel` or /dmsetup → 3) Settings.",
+            user=interaction.user), ephemeral=True)
+        return
+    await _delete_log_webhook(interaction.guild, state, channel_id)
+    save_state(interaction.guild_id, state)
+    result = await send_log(interaction.guild, state, "Log webhook refreshed",
+                            "🪄's log webhook was recreated.",
+                            actor=interaction.user, channel_id=channel_id)
+    if result == "webhook":
+        await interaction.followup.send(embed=rnk_success(
+            "Webhook refreshed", "A fresh webhook was created and the test log went through it.",
+            user=interaction.user), ephemeral=True)
+    elif result == "channel":
+        await interaction.followup.send(embed=rnk_warning(
+            "Refresh posted as a normal message",
+            "I couldn't create a webhook — 🪄 needs the **Manage Webhooks** "
+            "permission in the log channel.",
+            user=interaction.user), ephemeral=True)
+    else:
+        await interaction.followup.send(embed=rnk_error(
+            "Refresh failed",
+            "I couldn't post in the log channel — check I can send messages there.",
+            user=interaction.user), ephemeral=True)
+
+
+tree.add_command(logwebhook_group)
+
+
+# (Prefix versions — ,logwebhook status/test/refresh — live with the other
+# prefix groups further down, after _prefix_dm_admin is defined.)
 
 # -------------------------------------------------------------- network -----
 
@@ -1536,7 +1935,7 @@ async def _make_partner_invite(partner_guild: discord.Guild):
             continue
         try:
             invite = await ch.create_invite(max_age=INVITE_MAX_AGE, max_uses=0,
-                                            reason="rnk network welcome")
+                                            reason="🪄 network welcome")
             return invite.url
         except discord.DiscordException:
             continue
@@ -1559,7 +1958,7 @@ async def network_link(interaction: discord.Interaction, target: str):
     if partner_guild is None:
         await interaction.response.send_message(embed=rnk_error(
             "Server not found",
-            "I got the server from that link, but I'm not in it yet — invite rnk to it first, then run `/network link` again.",
+            "I got the server from that link, but I'm not in it yet — invite 🪄 to it first, then run `/network link` again.",
             user=interaction.user), ephemeral=True)
         return
     state = _state(interaction)
@@ -1576,6 +1975,12 @@ async def network_link(interaction: discord.Interaction, target: str):
     partner_state = load_state(partner_id)
     partner_state["partner_id"] = interaction.guild_id
     save_state(partner_id, partner_state)
+    await send_log(interaction.guild, state, "Servers linked",
+                   f"Linked to **{partner_guild.name}**.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await send_log(partner_guild, partner_state, "Servers linked",
+                   f"Linked to **{interaction.guild.name}**.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success(
         "Servers linked",
         f"Network is now **{_network_name(state, interaction.guild.name)}**.",
@@ -1603,6 +2008,12 @@ async def network_unlink(interaction: discord.Interaction):
     if partner_state.get("partner_id") == interaction.guild_id:
         partner_state["partner_id"] = None
         save_state(partner_id, partner_state)
+    await send_log(interaction.guild, state, "Servers unlinked",
+                   f"Unlinked from **{partner_name}**.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await send_log(partner_guild, partner_state, "Servers unlinked",
+                   f"Unlinked from **{interaction.guild.name}**.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_info(
         "Unlinked", f"Unlinked from **{partner_name}**. Join DMs will stop mentioning a partner.",
         user=interaction.user), ephemeral=True)
@@ -1615,7 +2026,7 @@ async def network_status(interaction: discord.Interaction):
     partner_guild = _partner_guild(state)
     if state.get("partner_id") and partner_guild is None:
         partner_line = (f"Linked to server ID `{state['partner_id']}`, but I can't see it right now "
-                        "(did rnk get removed from it?).")
+                        "(did 🪄 get removed from it?).")
     elif partner_guild:
         partner_line = f"**{partner_guild.name}** (ID `{partner_guild.id}`)"
     else:
@@ -1639,6 +2050,9 @@ async def network_name_cmd(interaction: discord.Interaction, name: str):
     if name.strip().lower() == "clear":
         state["network_name"] = None
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Network name reset",
+                       "Network name is back to the default.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.send_message(embed=rnk_success(
             "Network name reset",
             f"Back to the default: **{_network_name(state, interaction.guild.name)}**.",
@@ -1651,6 +2065,9 @@ async def network_name_cmd(interaction: discord.Interaction, name: str):
         return
     state["network_name"] = name.strip()
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Network name updated",
+                   f"Network name is now **{state['network_name']}**.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success(
         "Network name updated", f"Network name is now **{state['network_name']}**.",
         user=interaction.user), ephemeral=True)
@@ -1663,6 +2080,12 @@ async def network_channel(interaction: discord.Interaction, channel: discord.Tex
     state = _state(interaction)
     state["announce_channel_id"] = channel.id if channel else None
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state,
+                   "Announce channel set" if channel else "Announce channel cleared",
+                   f"Network posts will go to {channel.mention} in this server." if channel
+                   else "Network posts will go to the channel the announce command runs in.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     if channel:
         await interaction.response.send_message(embed=rnk_success(
             "Announce channel set",
@@ -1750,15 +2173,24 @@ async def network_announce(interaction: discord.Interaction, message: str,
             "Couldn't post here",
             f"I couldn't post in {here.mention} — check I can send messages there.",
             user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, state, "Announcement failed",
+                       f"Couldn't post in {here.mention}.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         return
     if error:
         await interaction.followup.send(embed=rnk_warning(
             "Posted here only",
             f"Posted {where[0]}, but {error}.", user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, state, "Announcement partially posted",
+                       f"Posted {where[0]}, but {error}.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         return
     await interaction.followup.send(embed=rnk_success(
         "Announcement posted", "Posted " + " and ".join(where) + ".",
         user=interaction.user), ephemeral=True)
+    await send_log(interaction.guild, state, "Announcement posted",
+                   "Posted " + " and ".join(where) + ".", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
 
 
 tree.add_command(network)
@@ -1793,6 +2225,9 @@ async def welcome_dm_set(interaction: discord.Interaction, message: str):
     state = _state(interaction)
     state["welcome_dm_message"] = message
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Welcome DM saved",
+                   "Custom welcome DM text updated.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     fields = [("Status", "on" if state.get("welcome_dm_enabled") else
                "off — turn it on with `/welcome dm enable`", True)]
     if warning:
@@ -1832,6 +2267,10 @@ async def welcome_dm_enable(interaction: discord.Interaction):
     state = _state(interaction)
     state["welcome_dm_enabled"] = True
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Welcome DMs on",
+                   "Every new member will get the welcome DM when they join.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success(
         "Welcome DMs on",
         "Every new member will get the DM when they join.",
@@ -1844,6 +2283,9 @@ async def welcome_dm_disable(interaction: discord.Interaction):
     state = _state(interaction)
     state["welcome_dm_enabled"] = False
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Welcome DMs off",
+                   "Welcome DMs are off.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_info(
         "Welcome DMs off", "Welcome DMs are off.",
         user=interaction.user), ephemeral=True)
@@ -1867,14 +2309,23 @@ async def welcome_dm_test(interaction: discord.Interaction):
             "Check your DM privacy settings (Server Settings → Privacy → "
             "Allow direct messages), then try again.",
             user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, _state_, "Welcome DM test failed",
+                       "Couldn't DM you — DMs closed.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(_state_) or _state_.get("log_channel_id"))
         return
     except discord.DiscordException as e:
         await interaction.followup.send(embed=rnk_error(
             "Couldn't send the test DM", str(e), user=interaction.user), ephemeral=True)
+        await send_log(interaction.guild, _state_, "Welcome DM test failed",
+                       f"Discord error: {e}.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(_state_) or _state_.get("log_channel_id"))
         return
     await interaction.followup.send(embed=rnk_success(
         "Test DM sent", "Check your DMs. Only you got it.",
         user=interaction.user), ephemeral=True)
+    await send_log(interaction.guild, _state_, "Welcome DM test sent",
+                   "Test welcome DM delivered.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(_state_) or _state_.get("log_channel_id"))
 
 
 @welcome_dm.command(name="clear", description="Reset the welcome DM back to the default message")
@@ -1883,6 +2334,9 @@ async def welcome_dm_clear(interaction: discord.Interaction):
     state = _state(interaction)
     state["welcome_dm_message"] = None
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Welcome DM reset",
+                   "Welcome DM is back to the default message.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     _s, partner_name, template = _welcome_context(interaction)
     await interaction.response.send_message(embed=rnk_success(
         "Welcome DM reset", "Back to the default message.",
@@ -1913,20 +2367,13 @@ def _dm_log_channel_id(state: dict):
     return dm.get("log_channel_id") or state.get("log_channel_id")
 
 
-async def _log_dm(guild, state, title: str, description: str = "", colour: int = BRONZE):
+async def _log_dm(guild, state, title: str, description: str = "", colour: int = BRONZE,
+                actor=None):
     """Post a DM-system note to the DM log channel (falls back to the
-    icon log channel). Best-effort: never raises."""
-    channel_id = _dm_log_channel_id(state)
-    if not channel_id:
-        return
-    channel = guild.get_channel(channel_id) if guild else None
-    if channel is None:
-        return
-    try:
-        await channel.send(embed=rnk_embed(title, description, colour,
-                                           footer=f"rnk • {guild.name}"))
-    except discord.DiscordException:
-        pass
+    icon log channel) — via send_log, so it goes through the
+    auto-created webhook when one exists. Best-effort: never raises."""
+    await send_log(guild, state, title, description, actor=actor,
+                   channel_id=_dm_log_channel_id(state), colour=colour)
 
 
 def _record_dm_event(state: dict, event_type: str, user_id: int):
@@ -2060,6 +2507,9 @@ async def _send_gated_dm(guild, member, role_id=None, role_name=""):
     if dm.get("paused"):
         return "paused"
     if has_received_dm(dm.get("sent") or {}, member.id):
+        await _log_dm(guild, state, "Welcome DM skipped — already sent",
+                      f"<@{member.id}> already got a welcome DM, so no second one was sent.",
+                      actor=member)
         return "already_sent"
     if guild.get_member(member.id) is None:
         return "left"
@@ -2081,18 +2531,27 @@ async def _send_gated_dm(guild, member, role_id=None, role_name=""):
         dm["pending"].pop(str(member.id), None)
         _record_dm_event(state, "sent", member.id)
         save_state(guild.id, state)
+        await _log_dm(guild, state, "Welcome DM sent",
+                      f"<@{member.id}> got the welcome DM (role **{rname}**).",
+                      actor=member)
     elif status == "closed":
         _record_dm_event(state, "failed", member.id)
         save_state(guild.id, state)
         await _log_dm(guild, state, "DM not delivered — DMs closed",
                       f"<@{member.id}> ({member.name}) has DMs closed, so the "
-                      f"welcome DM for role **{rname}** was not sent. No retry.", AMBER)
+                      f"welcome DM for role **{rname}** was not sent. No retry.", AMBER,
+                      actor=member)
     elif status == "rate_limited":
         log.warning("Guild %s: DM rate-limited, retry_after=%s", guild.id, detail)
+        await _log_dm(guild, state, "Welcome DM rate-limited",
+                      f"DM to <@{member.id}> hit a rate limit (retry after {detail}s) — re-queued once.",
+                      AMBER, actor=member)
     else:
         _record_dm_event(state, "failed", member.id)
         save_state(guild.id, state)
         log.info("Guild %s: gated DM to %s failed (%s)", guild.id, member.id, detail)
+        await _log_dm(guild, state, "Welcome DM failed",
+                      f"DM to <@{member.id}> failed ({detail}).", AMBER, actor=member)
     if had_ping:
         await _log_dm(guild, state, "Template warning",
                       f"The template for **{rname}** contained @everyone/@here — "
@@ -2198,6 +2657,13 @@ async def on_member_join(member: discord.Member):
         tpl, rid, rname = _choose_dm_for_member(guild, state, member)
         if rid is not None and not dm.get("paused"):
             await _enqueue_gated_dm(guild.id, member.id, rid, rname)
+            await _log_dm(guild, state, "Welcome DM queued",
+                          f"<@{member.id}> joined and has role **{rname}** — DM queued.",
+                          actor=member)
+        elif rid is None:
+            await _log_dm(guild, state, "Member joined — pending welcome DM",
+                          f"<@{member.id}> joined and is waiting for the required roles.",
+                          actor=member)
         return
     # Legacy path — unchanged behaviour.
     if not state.get("welcome_dm_enabled"):
@@ -2220,10 +2686,17 @@ async def on_member_join(member: discord.Member):
         await member.send(embed=build_welcome_dm_embed(
             guild.name, text, partner_name, icon_url,
             network_name=_network_name(state, guild.name)))
+        await _log_dm(guild, state, "Welcome DM sent",
+                      f"<@{member.id}> got the welcome DM.", actor=member)
     except discord.Forbidden:
         log.info("Guild %s: could not DM new member %s (DMs closed)", guild.id, member.id)
+        await _log_dm(guild, state, "DM not delivered — DMs closed",
+                      f"<@{member.id}> has DMs closed, so the welcome DM was not sent. No retry.",
+                      AMBER, actor=member)
     except discord.DiscordException as e:
         log.info("Guild %s: welcome DM to %s failed (%s)", guild.id, member.id, e)
+        await _log_dm(guild, state, "Welcome DM failed",
+                      f"DM to <@{member.id}> failed ({e}).", AMBER, actor=member)
 
 
 @client.event
@@ -2247,10 +2720,16 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         return
     tpl, rid, rname = _choose_dm_for_member(guild, state, after)
     if rid is None:
+        if not required_roles_met(dm, after_ids):
+            await _log_dm(guild, state, "Required roles not met — still pending",
+                          f"<@{after.id}> gained a role but doesn't have all required roles yet.",
+                          actor=after)
         return
     dm["pending"].pop(str(after.id), None)
     save_state(guild.id, state)
     await _enqueue_gated_dm(guild.id, after.id, rid, rname)
+    await _log_dm(guild, state, "Welcome DM queued",
+                  f"<@{after.id}> gained role **{rname}** — DM queued.", actor=after)
 
 
 @client.event
@@ -2344,7 +2823,8 @@ def _dm_config_lines(guild, state) -> list:
         f"Priority: first listed = highest priority",
         f"Timeout: {dm.get('pending_timeout_hours')}h",
         f"Log channel: <#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "Log channel: not set (falls back to icon log channel)",
-        f"Admin role: <@&{dm.get('admin_role_id')}> (set, but it no longer grants command access)" if dm.get("admin_role_id") else "Admin role: not set (only the bot owner + server owner can use rnk)",
+        f"Log webhook: {describe_log_webhook(state, dm.get('log_channel_id') or state.get('log_channel_id'))}",
+        f"Admin role: <@&{dm.get('admin_role_id')}> (set, but it no longer grants command access)" if dm.get("admin_role_id") else "Admin role: not set (only the bot owner + server owner can use 🪄)",
         f"Shared roles (network): {'on' if dm.get('shared_roles') else 'off'}",
         f"Footer: {dm.get('custom_footer') or 'default'}",
         f"Default template: {default_tpl[:200]}",
@@ -2418,6 +2898,17 @@ class _AuthorizedView(discord.ui.View):
                 embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
                 ephemeral=True)
         except discord.DiscordException:
+            pass
+        try:
+            guild = interaction.guild
+            if guild is not None and should_log_denial(guild.id, interaction.user.id):
+                state = load_state(guild.id)
+                await send_log(guild, state, "Button denied",
+                               f"<@{interaction.user.id}> tried to press a setup button but isn't "
+                               "the bot owner or the server owner.",
+                               actor=interaction.user,
+                               channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+        except Exception:
             pass
         return False
 
@@ -2563,6 +3054,10 @@ class DmRolesStepView(_AuthorizedView):
         state = load_state(interaction.guild_id)
         remove_eligible_roles(dm_state(state), [int(v) for v in values])
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Eligible roles removed",
+                       "Removed: " + ", ".join(f"<@&{v}>" for v in values) + ".",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         # Rebuild the view so the removal dropdown lists only the
         # roles that are still eligible.
         view = DmRolesStepView(interaction.guild or self.guild)
@@ -2593,6 +3088,11 @@ class DmRolesStepView(_AuthorizedView):
         state = load_state(interaction.guild_id)
         set_eligible_roles(dm_state(state), [int(r.id) for r in select.values])
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Eligible roles updated",
+                       "Eligible roles: " + ", ".join(f"<@&{r.id}>" for r in select.values) + "."
+                       if select.values else "Eligible roles cleared — nobody gets a DM.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
     @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Required roles — member needs ALL of them (up to 5)",
@@ -2602,6 +3102,11 @@ class DmRolesStepView(_AuthorizedView):
         # Empty selection clears the gate (back to any-eligible-role).
         set_required_roles(dm_state(state), [int(r.id) for r in select.values])
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Required roles updated",
+                       "Member needs ALL of: " + ", ".join(f"<@&{r.id}>" for r in select.values) + "."
+                       if select.values else "Required-roles gate cleared — any eligible role triggers.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
     @discord.ui.button(label="Priority order", style=discord.ButtonStyle.secondary)
@@ -2620,6 +3125,9 @@ class DmRolesStepView(_AuthorizedView):
             ordered += [r for r in d.get("eligible_roles") or [] if r not in ordered]
             d["eligible_roles"] = ordered
             save_state(it.guild_id, st)
+            await send_log(it.guild, st, "Priority order updated",
+                           "First = highest priority.", actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
             await it.response.send_message(embed=rnk_success("Priority updated", "First = highest priority.", user=it.user), ephemeral=True)
 
         await interaction.response.send_modal(_TextModal(
@@ -2631,6 +3139,10 @@ class DmRolesStepView(_AuthorizedView):
         state = load_state(interaction.guild_id)
         dm_state(state)["required_roles"] = []
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Required roles cleared",
+                       "Required-roles gate cleared — any eligible role triggers.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
     @discord.ui.button(label="Clear all eligible", style=discord.ButtonStyle.danger)
@@ -2639,6 +3151,10 @@ class DmRolesStepView(_AuthorizedView):
         dm = dm_state(state)
         remove_eligible_roles(dm, list(dm.get("eligible_roles") or []))
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Eligible roles cleared",
+                       "All eligible roles removed — nobody gets a DM.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         # Rebuild the view: with no eligible roles left there is no
         # removal dropdown to show.
         view = DmRolesStepView(interaction.guild or self.guild)
@@ -2704,6 +3220,9 @@ class DmMessageStepView(_AuthorizedView):
                 set_template_text(d, str(match[0]), cleaned)
             save_state(it.guild_id, st)
             warn = " (@everyone/@here became plain text.)" if had_ping else ""
+            await send_log(it.guild, st, "Template saved",
+                           f"Template for **{role_text}** updated.", actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
             await it.response.send_message(embed=rnk_success("Template saved", f"Template for **{role_text}** saved.{warn}", user=it.user), ephemeral=True)
 
         await interaction.response.send_modal(_TemplateModal(submit))
@@ -2720,11 +3239,14 @@ class DmMessageStepView(_AuthorizedView):
             cleaned, _ = sanitize_dm_text(value)
             dm_state(st)["custom_footer"] = cleaned.strip() or None
             save_state(it.guild_id, st)
+            await send_log(it.guild, st, "DM footer updated",
+                           "Custom DM footer saved (empty = default).", actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
             await it.response.send_message(embed=rnk_success("Footer updated", "Custom DM footer saved (empty = default).", user=it.user), ephemeral=True)
 
         await interaction.response.send_modal(_TextModal(
             "DM footer", "Custom footer for role-gated DMs (empty = default)",
-            placeholder="e.g. rnk • {server}", paragraph=True, on_submit=submit))
+            placeholder="e.g. 🪄 • {server}", paragraph=True, on_submit=submit))
 
     @discord.ui.button(label="← Back", style=discord.ButtonStyle.secondary)
     async def back_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -2790,6 +3312,14 @@ class DmTemplateRequiredView(_AuthorizedView):
         values = (interaction.data or {}).get("values") or []
         set_template_required_roles(dm, self.template_key, [int(v) for v in values])
         save_state(interaction.guild_id, state)
+        names = _role_names_map(interaction.guild)
+        label = "default" if self.template_key == "default" else names.get(int(self.template_key), self.template_key)
+        await send_log(interaction.guild, state, "Template requirements updated",
+                       f"The **{label}** template now needs ALL of: "
+                       + ", ".join(f"<@&{v}>" for v in values) + "."
+                       if values else f"The **{label}** template has no required roles now.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         view = DmTemplateRequiredView(interaction.guild or self.guild,
                                       template_key=self.template_key)
         await interaction.response.edit_message(embed=view._step_embed(interaction.user), view=view)
@@ -2818,6 +3348,7 @@ class DmSettingsStepView(_AuthorizedView):
         return rnk_status("DM setup — 3) Settings", "\n".join([
             f"Timeout: {dm.get('pending_timeout_hours')}h (pending DMs expire after this)",
             f"Log channel: {log}",
+            f"Log webhook: {describe_log_webhook(state, dm.get('log_channel_id') or state.get('log_channel_id'))}",
             f"Network name: {_network_name(state, self.guild.name)}",
             "Defaults are already filled in — change only what you need.",
         ]), user=user)
@@ -2831,8 +3362,17 @@ class DmSettingsStepView(_AuthorizedView):
     async def pick_log(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         state = load_state(interaction.guild_id)
         dm = dm_state(state)
-        dm["log_channel_id"] = int(select.values[0].id) if select.values else None
+        old_id = dm.get("log_channel_id")
+        new_id = int(select.values[0].id) if select.values else None
+        if old_id and old_id != new_id:
+            await _delete_log_webhook(interaction.guild, state, old_id)
+        dm["log_channel_id"] = new_id
         save_state(interaction.guild_id, state)
+        if new_id:
+            # Creates 🪄's own webhook in the new channel on the spot.
+            await send_log(interaction.guild, state, "Log channel updated",
+                           f"DM logs will go to <#{new_id}>.", actor=interaction.user,
+                           channel_id=new_id)
         await interaction.response.edit_message(embed=self._step_embed(interaction.user), view=self)
 
     @discord.ui.button(label="Timeout", style=discord.ButtonStyle.secondary)
@@ -2849,6 +3389,9 @@ class DmSettingsStepView(_AuthorizedView):
             st = load_state(it.guild_id)
             dm_state(st)["pending_timeout_hours"] = hours
             save_state(it.guild_id, st)
+            await send_log(it.guild, st, "Timeout updated",
+                           f"Pending DMs expire after {hours}h.", actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
             await it.response.send_message(embed=rnk_success("Timeout updated", f"Pending DMs expire after **{hours}h**.", user=it.user), ephemeral=True)
 
         await interaction.response.send_modal(_TextModal(
@@ -2869,6 +3412,9 @@ class DmSettingsStepView(_AuthorizedView):
                     return
                 st["network_name"] = value.strip()
             save_state(it.guild_id, st)
+            await send_log(it.guild, st, "Network name updated",
+                           f"Network is now **{_network_name(st, it.guild.name)}**.", actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
             await it.response.send_message(embed=rnk_success(
                 "Network name updated",
                 f"Network is now **{_network_name(st, it.guild.name)}**. It shows in /network status, network announcements, and the join-DM footer when linked.",
@@ -2893,6 +3439,9 @@ class DmConfirmView(_AuthorizedView):
         state = load_state(interaction.guild_id)
         dm_state(state)["paused"] = False
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "DM system live",
+                       "Role-gated welcome DMs are on.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=rnk_success(
             "DM system live", "Role-gated welcome DMs are on. New members go into the pending queue until they get an eligible role.",
             user=interaction.user), view=None)
@@ -2942,6 +3491,9 @@ async def dmroles_add_slash(interaction: discord.Interaction, role: discord.Role
         return
     dm["eligible_roles"].append(int(role.id))
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Eligible role added",
+                   f"{role.mention} is now DM-eligible.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Role added", f"{role.mention} is now DM-eligible (lowest priority — use /dmpriority to move it up).", user=interaction.user), ephemeral=True)
 
 
@@ -2956,6 +3508,9 @@ async def dmroles_remove_slash(interaction: discord.Interaction, role: discord.R
         return
     remove_eligible_roles(dm, [int(role.id)])
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Eligible role removed",
+                   f"{role.mention} no longer triggers welcome DMs.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Role removed", f"{role.mention} no longer triggers welcome DMs.", user=interaction.user), ephemeral=True)
 
 
@@ -2991,6 +3546,9 @@ async def dmroles_add_prefix(ctx: commands.Context, role: discord.Role):
         return
     dm["eligible_roles"].append(int(role.id))
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Eligible role added",
+                   f"{role.mention} is now DM-eligible.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Role added", f"{role.mention} is now DM-eligible.", user=ctx.author))
 
 
@@ -3001,6 +3559,9 @@ async def dmroles_remove_prefix(ctx: commands.Context, role: discord.Role):
     dm = dm_state(state)
     remove_eligible_roles(dm, [int(role.id)])
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Eligible role removed",
+                   f"{role.mention} no longer triggers welcome DMs.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Role removed", f"{role.mention} no longer triggers welcome DMs.", user=ctx.author))
 
 
@@ -3033,6 +3594,10 @@ async def dmrequired_add_slash(interaction: discord.Interaction, role: discord.R
         return
     dm["required_roles"].append(int(role.id))
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Required role added",
+                   f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Required role added", f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.", user=interaction.user), ephemeral=True)
 
 
@@ -3047,6 +3612,10 @@ async def dmrequired_remove_slash(interaction: discord.Interaction, role: discor
         return
     dm["required_roles"] = [r for r in dm["required_roles"] if int(r) != int(role.id)]
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Required role removed",
+                   f"{role.mention} is no longer required for the welcome DM.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Required role removed", f"{role.mention} is no longer required for the welcome DM.", user=interaction.user), ephemeral=True)
 
 
@@ -3085,6 +3654,10 @@ async def dmrequired_add_prefix(ctx: commands.Context, role: discord.Role):
         return
     dm["required_roles"].append(int(role.id))
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Required role added",
+                   f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Required role added", f"{role.mention} is now required — the welcome DM only sends once a member has ALL required roles.", user=ctx.author))
 
 
@@ -3095,6 +3668,10 @@ async def dmrequired_remove_prefix(ctx: commands.Context, role: discord.Role):
     dm = dm_state(state)
     dm["required_roles"] = [r for r in dm.get("required_roles") or [] if int(r) != int(role.id)]
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Required role removed",
+                   f"{role.mention} is no longer required for the welcome DM.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Required role removed", f"{role.mention} is no longer required for the welcome DM.", user=ctx.author))
 
 
@@ -3177,6 +3754,11 @@ async def dmtemplaterequired_add_slash(interaction: discord.Interaction,
     set_template_required_roles(dm, key, current + added)
     save_state(interaction.guild_id, state)
     label = _template_key_label(interaction.guild, key)
+    await send_log(interaction.guild, state, "Template requirement added",
+                   f"The **{label}** template now needs ALL of: "
+                   + ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key)) + ".",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     req = ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key))
     await interaction.response.send_message(embed=rnk_success(
         "Template requirement added",
@@ -3212,6 +3794,11 @@ async def dmtemplaterequired_remove_slash(interaction: discord.Interaction,
         return
     set_template_required_roles(dm, key, [r for r in current if r != int(required_role.id)])
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Template requirement removed",
+                   f"{required_role.mention} is no longer required for the "
+                   f"**{_template_key_label(interaction.guild, key)}** template.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success(
         "Template requirement removed",
         f"{required_role.mention} is no longer required for the **{_template_key_label(interaction.guild, key)}** template.",
@@ -3251,6 +3838,10 @@ async def dmtemplaterequired_clear_slash(interaction: discord.Interaction, role:
     key = "default" if role is None else str(role.id)
     set_template_required_roles(dm, key, [])
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Template requirements cleared",
+                   f"The **{_template_key_label(interaction.guild, key)}** template has no required roles now.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success(
         "Template requirements cleared",
         f"The **{_template_key_label(interaction.guild, key)}** template has no required roles now.",
@@ -3299,6 +3890,11 @@ async def dmtemplaterequired_add_prefix(ctx: commands.Context, target: str = "de
         return
     set_template_required_roles(dm, key, current + added)
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Template requirement added",
+                   f"The **{_template_key_label(ctx.guild, key)}** template now needs ALL of: "
+                   + ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key)) + ".",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     req = ", ".join(f"<@&{r}>" for r in get_template_required_roles(dm, key))
     await ctx.send(embed=rnk_success(
         "Template requirement added",
@@ -3328,6 +3924,11 @@ async def dmtemplaterequired_remove_prefix(ctx: commands.Context, target: str = 
     current = get_template_required_roles(dm, key)
     set_template_required_roles(dm, key, [r for r in current if r != int(required.id)])
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Template requirement removed",
+                   f"{required.mention} is no longer required for the "
+                   f"**{_template_key_label(ctx.guild, key)}** template.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success(
         "Template requirement removed",
         f"{required.mention} is no longer required for the **{_template_key_label(ctx.guild, key)}** template.",
@@ -3373,6 +3974,10 @@ async def dmtemplaterequired_clear_prefix(ctx: commands.Context, target: str = "
     dm = dm_state(state)
     set_template_required_roles(dm, key, [])
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Template requirements cleared",
+                   f"The **{_template_key_label(ctx.guild, key)}** template has no required roles now.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success(
         "Template requirements cleared",
         f"The **{_template_key_label(ctx.guild, key)}** template has no required roles now.",
@@ -3403,6 +4008,9 @@ async def dmtemplate_slash(interaction: discord.Interaction, message: str, role:
         label = role.name
     save_state(interaction.guild_id, state)
     warn = " (@everyone/@here became plain text.)" if had_ping else ""
+    await send_log(interaction.guild, state, "Template saved",
+                   f"Template for **{label}** updated.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Template saved", f"Template for **{label}** saved.{warn}", user=interaction.user), ephemeral=True)
 
 
@@ -3428,6 +4036,9 @@ async def dmtemplate_prefix(ctx: commands.Context, role: discord.Role = None, *,
         set_template_text(dm, str(role.id), cleaned)
         label = role.name
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Template saved",
+                   f"Template for **{label}** updated.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Template saved", f"Template for **{label}** saved.", user=ctx.author))
 
 
@@ -3452,6 +4063,9 @@ async def dmpriority_slash(interaction: discord.Interaction, order: str = None):
     if order:
         _apply_priority_order(state, order, interaction.guild)
         save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Priority order updated",
+                       "First = highest priority.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     dm = dm_state(state)
     names = _role_names_map(interaction.guild)
     lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("eligible_roles") or [])]
@@ -3467,6 +4081,9 @@ async def dmpriority_prefix(ctx: commands.Context, *, order: str = ""):
     if order.strip():
         _apply_priority_order(state, order, ctx.guild)
         save_state(ctx.guild.id, state)
+        await send_log(ctx.guild, state, "Priority order updated",
+                       "First = highest priority.", actor=ctx.author,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     dm = dm_state(state)
     names = _role_names_map(ctx.guild)
     lines = [f"{i+1}. <@&{r}> ({names.get(int(r), '?')})" for i, r in enumerate(dm.get("eligible_roles") or [])]
@@ -3496,10 +4113,21 @@ async def dmtest_slash(interaction: discord.Interaction, user: discord.Member):
     status, detail = await _attempt_dm_send(user, embed)
     if status == "sent":
         await interaction.followup.send(embed=rnk_success("Test DM sent", f"Delivered to {user.mention} (role: **{rname}**).", user=interaction.user), ephemeral=True)
+        await send_log(guild, state, "Test DM sent",
+                       f"Test DM delivered to {user.mention} (role: **{rname}**).",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     elif status == "closed":
         await interaction.followup.send(embed=rnk_error("Test DM failed", f"{user.mention} has DMs closed.", user=interaction.user), ephemeral=True)
+        await send_log(guild, state, "Test DM failed",
+                       f"{user.mention} has DMs closed.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     else:
         await interaction.followup.send(embed=rnk_error("Test DM failed", detail or "Discord error — try again.", user=interaction.user), ephemeral=True)
+        await send_log(guild, state, "Test DM failed",
+                       f"Test DM to {user.mention} failed ({detail or 'Discord error'}).",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
 
 
 @client.command(name="dmtest")
@@ -3521,8 +4149,15 @@ async def dmtest_prefix(ctx: commands.Context, user: discord.Member):
     status, detail = await _attempt_dm_send(user, embed)
     if status == "sent":
         await ctx.send(embed=rnk_success("Test DM sent", f"Delivered to {user.mention} (role: **{rname}**).", user=ctx.author))
+        await send_log(guild, state, "Test DM sent",
+                       f"Test DM delivered to {user.mention} (role: **{rname}**).",
+                       actor=ctx.author,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     else:
         await ctx.send(embed=rnk_error("Test DM failed", "DMs closed." if status == "closed" else (detail or "Discord error."), user=ctx.author))
+        await send_log(guild, state, "Test DM failed",
+                       f"Test DM to {user.mention} failed.", actor=ctx.author,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
 
 
 # -------------------------------------------------------- slash: dmstats ---
@@ -3558,6 +4193,9 @@ async def dmpause_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
     dm_state(state)["paused"] = True
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "DMs paused",
+                   "Role-gated DMs are off. Config is kept.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_info("DMs paused", "Role-gated DMs are off. Config is kept — use /dmresume to turn them back on.", user=interaction.user), ephemeral=True)
 
 
@@ -3567,6 +4205,9 @@ async def dmresume_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
     dm_state(state)["paused"] = False
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "DMs resumed",
+                   "Role-gated DMs are on again.", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("DMs resumed", "Role-gated DMs are on again.", user=interaction.user), ephemeral=True)
     await _resume_pending_for_guild(interaction.guild)
 
@@ -3577,6 +4218,9 @@ async def dmpause_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     dm_state(state)["paused"] = True
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "DMs paused",
+                   "Role-gated DMs are off. Config is kept.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_info("DMs paused", "Role-gated DMs are off. Config is kept.", user=ctx.author))
 
 
@@ -3586,6 +4230,9 @@ async def dmresume_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     dm_state(state)["paused"] = False
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "DMs resumed",
+                   "Role-gated DMs are on again.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("DMs resumed", "Role-gated DMs are on again.", user=ctx.author))
     await _resume_pending_for_guild(ctx.guild)
 
@@ -3615,8 +4262,10 @@ async def dmadminrole_slash(interaction: discord.Interaction, role: discord.Role
     state = load_state(interaction.guild_id)
     dm_state(state)["admin_role_id"] = int(role.id) if role else None
     save_state(interaction.guild_id, state)
-    msg = (f"DM admin role is now {role.mention}. (It no longer grants command access on its own - only the bot owner and server owner can use rnk.)"
-           if role else "DM admin role cleared. (Only the bot owner and server owner can use rnk.)")
+    msg = (f"DM admin role is now {role.mention}. (It no longer grants command access on its own - only the bot owner and server owner can use 🪄.)"
+           if role else "DM admin role cleared. (Only the bot owner and server owner can use 🪄.)")
+    await send_log(interaction.guild, state, "Admin role updated", msg, actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Admin role updated", msg, user=interaction.user), ephemeral=True)
 
 
@@ -3626,7 +4275,11 @@ async def dmadminrole_prefix(ctx: commands.Context, role: discord.Role = None):
     state = load_state(ctx.guild.id)
     dm_state(state)["admin_role_id"] = int(role.id) if role else None
     save_state(ctx.guild.id, state)
-    await ctx.send(embed=rnk_success("Admin role updated", f"DM admin role is now {role.mention}. (It no longer grants access on its own.)" if role else "DM admin role cleared. (Only the bot owner and server owner can use rnk.)", user=ctx.author))
+    await send_log(ctx.guild, state, "Admin role updated",
+                   f"DM admin role is now {role.mention}." if role else "DM admin role cleared.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await ctx.send(embed=rnk_success("Admin role updated", f"DM admin role is now {role.mention}. (It no longer grants access on its own.)" if role else "DM admin role cleared. (Only the bot owner and server owner can use 🪄.)", user=ctx.author))
 
 
 # ---------------------------------------------------------- slash: dmfooter -
@@ -3639,6 +4292,9 @@ async def dmfooter_slash(interaction: discord.Interaction, text: str = None):
     cleaned, _ = sanitize_dm_text(text or "")
     dm_state(state)["custom_footer"] = cleaned.strip() or None
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "DM footer updated",
+                   "Custom DM footer saved (empty = default).", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Footer updated", "Custom DM footer saved (empty = default).", user=interaction.user), ephemeral=True)
 
 
@@ -3649,6 +4305,9 @@ async def dmfooter_prefix(ctx: commands.Context, *, text: str = ""):
     cleaned, _ = sanitize_dm_text(text)
     dm_state(state)["custom_footer"] = cleaned.strip() or None
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "DM footer updated",
+                   "Custom DM footer saved.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Footer updated", "Custom DM footer saved.", user=ctx.author))
 
 
@@ -3663,6 +4322,10 @@ async def dmdata_forget_slash(interaction: discord.Interaction, user: discord.Me
     dm["sent"].pop(str(user.id), None)
     dm["pending"].pop(str(user.id), None)
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "User forgotten",
+                   f"Deleted {user.mention}'s sent and pending DM records. They can get a welcome DM again.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("User forgotten", f"Deleted {user.mention}'s sent and pending DM records in this server. They can get a welcome DM again if they gain an eligible role.", user=interaction.user), ephemeral=True)
 
 
@@ -3683,6 +4346,10 @@ async def dmdata_forget_prefix(ctx: commands.Context, user: discord.Member):
     dm["sent"].pop(str(user.id), None)
     dm["pending"].pop(str(user.id), None)
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "User forgotten",
+                   f"Deleted {user.mention}'s sent and pending DM records.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("User forgotten", f"Deleted {user.mention}'s sent and pending DM records in this server.", user=ctx.author))
 
 
@@ -3696,6 +4363,11 @@ async def network_sharedroles(interaction: discord.Interaction, mode: str):
     state = load_state(interaction.guild_id)
     dm_state(state)["shared_roles"] = (mode == "on")
     save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Shared roles " + mode,
+                   "Eligible-role list is shared across linked servers (matched by role NAME)."
+                   if mode == "on" else "Each server keeps its own eligible-role list.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success(
         "Shared roles " + mode,
         "Eligible-role list is shared across linked servers (matched by role NAME)." if mode == "on"
@@ -3714,7 +4386,83 @@ async def network_sharedroles_prefix(ctx: commands.Context, mode: str = "off"):
     state = load_state(ctx.guild.id)
     dm_state(state)["shared_roles"] = (mode.lower() == "on")
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Shared roles " + ("on" if mode.lower() == "on" else "off"),
+                   "Shared-role list updated.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Shared roles " + ("on" if mode.lower() == "on" else "off"), "Shared-role list updated.", user=ctx.author))
+
+
+# ------------------------------------------------------- prefix: logwebhook -
+
+@client.group(name="logwebhook", invoke_without_command=True)
+@_prefix_dm_admin()
+async def logwebhook_prefix(ctx: commands.Context):
+    await ctx.send(embed=rnk_info(
+        "logwebhook",
+        "Usage: `,logwebhook status` / `,logwebhook test` / `,logwebhook refresh`\n"
+        "No URL to paste — 🪄 creates its own webhook in the log channel automatically.",
+        user=ctx.author))
+
+
+@logwebhook_prefix.command(name="status")
+@_prefix_dm_admin()
+async def logwebhook_status_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    await ctx.send(embed=rnk_status(
+        "Log webhook", "\n".join(_logwebhook_status_lines(ctx.guild, state)),
+        user=ctx.author))
+
+
+@logwebhook_prefix.command(name="test")
+@_prefix_dm_admin()
+async def logwebhook_test_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
+    if not channel_id:
+        await ctx.send(embed=rnk_error(
+            "No log channel",
+            "Set a log channel first — `/icon logchannel #channel` or /dmsetup → 3) Settings.",
+            user=ctx.author))
+        return
+    result = await send_log(ctx.guild, state, "Log webhook test",
+                            "This is a test log — if you can see it, logging works.",
+                            actor=ctx.author, channel_id=channel_id)
+    if result == "webhook":
+        await ctx.send(embed=rnk_success("Test sent via webhook", "The test log went through 🪄's own webhook.", user=ctx.author))
+    elif result == "channel":
+        await ctx.send(embed=rnk_warning(
+            "Test posted as a normal message",
+            "The webhook isn't available — 🪄 needs the **Manage Webhooks** permission in the log channel.",
+            user=ctx.author))
+    else:
+        await ctx.send(embed=rnk_error("Test failed", "I couldn't post in the log channel.", user=ctx.author))
+
+
+@logwebhook_prefix.command(name="refresh")
+@_prefix_dm_admin()
+async def logwebhook_refresh_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
+    if not channel_id:
+        await ctx.send(embed=rnk_error(
+            "No log channel",
+            "Set a log channel first — `/icon logchannel #channel` or /dmsetup → 3) Settings.",
+            user=ctx.author))
+        return
+    await _delete_log_webhook(ctx.guild, state, channel_id)
+    save_state(ctx.guild.id, state)
+    result = await send_log(ctx.guild, state, "Log webhook refreshed",
+                            "🪄's log webhook was recreated.",
+                            actor=ctx.author, channel_id=channel_id)
+    if result == "webhook":
+        await ctx.send(embed=rnk_success("Webhook refreshed", "A fresh webhook was created.", user=ctx.author))
+    elif result == "channel":
+        await ctx.send(embed=rnk_warning(
+            "Refresh posted as a normal message",
+            "I couldn't create a webhook — 🪄 needs the **Manage Webhooks** permission in the log channel.",
+            user=ctx.author))
+    else:
+        await ctx.send(embed=rnk_error("Refresh failed", "I couldn't post in the log channel.", user=ctx.author))
 
 
 # ------------------------------------------------- mass DM / broadcast ----
@@ -3762,7 +4510,7 @@ async def _run_broadcast(guild_id: int, broadcast_id: str):
                 continue
             embed = rnk_embed(f"Message from {guild.name}", bc["message"], INVISIBLE,
                               thumbnail=guild.icon.url if getattr(guild, "icon", None) else None,
-                              footer=f"rnk • {guild.name}")
+                              footer=f"🪄 • {guild.name}")
             status, detail = await _attempt_dm_send(member, embed)
             if status == "sent":
                 bc.setdefault("sent", []).append(int(uid))
@@ -3831,12 +4579,12 @@ def build_approval_embed(kind: str, guild_name: str, initiator_id: int, payload:
                 f"Batches: **{len(batches)}** × {batch} • Delay between batches: **{delay}s** • Estimated time: **{est}**\n\n"
                 "Tap **Approve** to let it send, or **Deny** to stop it. "
                 f"This request expires in {APPROVAL_TIMEOUT_MINUTES} minutes.")
-        return rnk_embed("Approval needed — mass DM", desc, INVISIBLE, footer=f"rnk • {guild_name}")
+        return rnk_embed("Approval needed — mass DM", desc, INVISIBLE, footer=f"🪄 • {guild_name}")
     desc = (f"<@{int(initiator_id)}> wants to post this announcement in **{guild_name}** and its partner server — it mentions @everyone/@here.\n\n"
             f"**Message:** {payload.get('message')}\n\n"
             "Tap **Approve** to let it post, or **Deny** to stop it. "
             f"This request expires in {APPROVAL_TIMEOUT_MINUTES} minutes.")
-    return rnk_embed("Approval needed — announcement", desc, INVISIBLE, footer=f"rnk • {guild_name}")
+    return rnk_embed("Approval needed — announcement", desc, INVISIBLE, footer=f"🪄 • {guild_name}")
 
 
 async def _resolve_user(guild, user_id):
@@ -3921,7 +4669,7 @@ async def _notify_approval_outcome(guild, state, ap, status):
         await _dm_user_best_effort(
             initiator, rnk_embed(f"Approval {status}",
                                  f"Your {kind_label} in **{guild.name}** {verb}.",
-                                 INVISIBLE, footer=f"rnk • {guild.name}"))
+                                 INVISIBLE, footer=f"🪄 • {guild.name}"))
 
 
 def _create_broadcast_record(guild_id: int, author_id: int, payload: dict) -> str:
@@ -4105,6 +4853,11 @@ class BroadcastConfirmView(_AuthorizedView):
             _broadcast_tasks[interaction.guild_id] = asyncio.create_task(_run_broadcast(interaction.guild_id, bid))
             state = load_state(interaction.guild_id)
             prog = broadcast_progress(((dm_state(state).get("broadcasts") or {}).get(bid) or {}))
+            await send_log(interaction.guild, state, "Broadcast started",
+                           f"Broadcast **{bid}** is sending to {prog['total']} members in "
+                           f"{prog['batches_total']} batches (no second approver — one person is both).",
+                           actor=interaction.user,
+                           channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
             await interaction.response.edit_message(embed=rnk_success(
                 "Broadcast started", f"Broadcast **{bid}** is sending to {prog['total']} members in {prog['batches_total']} batches. Progress is posted to the log channel. Use /dmallstatus to check it.",
                 user=interaction.user), view=None)
@@ -4132,6 +4885,11 @@ class BroadcastConfirmView(_AuthorizedView):
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(interaction.guild_id)
+        await send_log(interaction.guild, state, "Broadcast cancelled",
+                       "The broadcast was cancelled before sending — nothing was sent.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await interaction.response.edit_message(embed=rnk_info(
             "Broadcast cancelled", "Nothing was sent.", user=interaction.user), view=None)
 
@@ -4175,6 +4933,11 @@ async def _start_dmall_flow(interaction_or_ctx, guild, author, message, role, ba
         f"Batches: **{len(batches)}** × {batch} • Delay between batches: **{delay}s** • Estimated time: **{est}**\n\n"
         + BROADCAST_WARNING + approval_note,
         user=author)
+    _flow_state = load_state(guild.id)
+    await send_log(guild, _flow_state, "Broadcast created — awaiting confirmation",
+                   f"Mass DM to {len(targets)} members prepared by <@{author.id}> — waiting for confirmation.",
+                   actor=author,
+                   channel_id=_dm_log_channel_id(_flow_state) or _flow_state.get("log_channel_id"))
     await respond(embed, BroadcastConfirmView(guild, cleaned, role, batch, delay, targets, skipped, author))
 
 
@@ -4262,6 +5025,10 @@ async def dmallcancel_slash(interaction: discord.Interaction):
     if task:
         task.cancel()
     prog = broadcast_progress(bc)
+    await send_log(interaction.guild, state, "Broadcast cancelled",
+                   f"Stopped at sent {prog['sent']} / {prog['total']}. Sent records are kept.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_info("Broadcast cancelled", f"Stopped at sent {prog['sent']} / {prog['total']}. Sent records are kept, so /dmallresume won't re-DM anyone.", user=interaction.user), ephemeral=True)
 
 
@@ -4278,6 +5045,9 @@ async def dmallcancel_prefix(ctx: commands.Context):
     task = _broadcast_tasks.pop(ctx.guild.id, None)
     if task:
         task.cancel()
+    await send_log(ctx.guild, state, "Broadcast cancelled",
+                   "Stopped. Sent records are kept.", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_info("Broadcast cancelled", "Stopped. Sent records are kept, so resume won't re-DM anyone.", user=ctx.author))
 
 
@@ -4296,6 +5066,10 @@ async def dmallresume_slash(interaction: discord.Interaction):
     bc["status"] = "running"
     save_state(interaction.guild_id, state)
     _broadcast_tasks[interaction.guild_id] = asyncio.create_task(_run_broadcast(interaction.guild_id, bc["id"]))
+    await send_log(interaction.guild, state, "Broadcast resumed",
+                   f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_success("Broadcast resumed", f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left, already-sent members won't get it again.", user=interaction.user), ephemeral=True)
 
 
@@ -4314,6 +5088,10 @@ async def dmallresume_prefix(ctx: commands.Context):
     bc["status"] = "running"
     save_state(ctx.guild.id, state)
     _broadcast_tasks[ctx.guild.id] = asyncio.create_task(_run_broadcast(ctx.guild.id, bc["id"]))
+    await send_log(ctx.guild, state, "Broadcast resumed",
+                   f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     await ctx.send(embed=rnk_success("Broadcast resumed", f"Resuming **{bc['id']}** — {prog['remaining']} member(s) left.", user=ctx.author))
 
 
@@ -4350,18 +5128,27 @@ async def rotation_loop():
             log.warning("Guild %s: icon file missing, skipping this cycle", guild_id)
             state["next_change"] = (now + timedelta(minutes=state["interval_minutes"])).isoformat()
             save_state(guild_id, state)
+            await send_log(guild, state, "Icon rotation skipped",
+                           "The icon file for this cycle is missing — re-add it with `/icon add`.",
+                           channel_id=state.get("log_channel_id"))
             continue
         except discord.Forbidden:
             log.warning("Guild %s: missing Manage Server permission, pausing rotation", guild_id)
             state["running"] = False
             state["next_change"] = None
             save_state(guild_id, state)
+            await send_log(guild, state, "Rotation paused",
+                           "Missing Manage Server permission — rotation stopped.",
+                           channel_id=state.get("log_channel_id"))
             continue
         except discord.HTTPException as e:
             # 429 rate limit (or other API error): back off, retry next cycle.
             log.warning("Guild %s: Discord blocked icon change (%s), retrying next cycle", guild_id, e)
             state["next_change"] = (now + timedelta(minutes=state["interval_minutes"])).isoformat()
             save_state(guild_id, state)
+            await send_log(guild, state, "Icon change blocked",
+                           f"Discord blocked the change ({e}) — retrying next cycle.",
+                           channel_id=state.get("log_channel_id"))
             continue
         state["next_change"] = (now + timedelta(minutes=state["interval_minutes"])).isoformat()
         save_state(guild_id, state)
@@ -4405,6 +5192,9 @@ async def on_ready():
                 log.info("Guild %s: %d pending approval(s) expired at restart: %s",
                          guild.id, len(expired_approvals), expired_approvals)
             await _resume_pending_for_guild(guild)
+            await send_log(guild, state, "Bot started",
+                           "rnk restarted — icon rotation and pending welcome DMs resumed.",
+                           channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         except Exception as e:
             log.warning("Guild %s: startup DM resume failed (%s)", guild.id, e)
 
@@ -4422,6 +5212,19 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         msg = "Something went wrong. Try again."
     embed = rnk_error(title, msg, user=interaction.user)
     try:
+        if interaction.guild is not None:
+            _state = load_state(interaction.guild.id)
+            is_denial = isinstance(error, app_commands.CheckFailure)
+            if not is_denial or should_log_denial(interaction.guild.id, interaction.user.id):
+                await send_log(interaction.guild, _state,
+                               "Command denied" if is_denial else "Command error",
+                               f"`/{getattr(interaction.command, 'qualified_name', '?')}` "
+                               f"{'was denied.' if is_denial else 'failed: ' + type(error).__name__ + '.'}",
+                               actor=interaction.user,
+                               channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
+    except Exception:
+        pass
+    try:
         if interaction.response.is_done():
             await interaction.followup.send(embed=embed, ephemeral=True)
         else:
@@ -4429,13 +5232,13 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     except discord.DiscordException:
         pass
 
-@client.command(name="help", description="How to use rnk")
+@client.command(name="help", description="How to use 🪄")
 async def help_prefix(ctx: commands.Context):
     """`,help` — the prefix version of `/icon help`. There was no prefix
     help command before, so `,help` fell through to the generic error
     handler. This lists the same cheat-sheet as the slash version."""
     await ctx.send(embed=rnk_info(
-        "rnk — how to use it",
+        "🪄 — how to use it",
         "Rotates your server icon, links two servers, and DMs new members.",
         user=ctx.author,
         fields=[("Icons", "`/icon add` — upload an image (PNG/JPG/GIF, max 10 MB)\n"
@@ -4448,9 +5251,11 @@ async def help_prefix(ctx: commands.Context):
                 ("Role-gated DMs", "`/dmsetup` — pick roles, required roles (all needed), templates, timeout, log channel, network name\n"
                  "`/dmtemplaterequired add @role @req1 @req2` — that template only applies to members with both roles", False),
                 ("Mass DMs", "`/dmall <message>` — confirm first, then the other owner approves it in DM, batches of 10, 60s apart", False),
+                ("Logs", "`/logwebhook status` — rnk makes its own webhook in the log channel, like Bleed\n"
+                 "Set a log channel with `/icon logchannel #channel` or in /dmsetup → 3) Settings", False),
                 ("Limits", f"Interval: {MIN_INTERVAL}–{MAX_INTERVAL} minutes "
                  "(min 5 — Discord rate-limits server edits).\n"
-                 "Only the bot owner and the server owner can use rnk. "
+                 "Only the bot owner and the server owner can use 🪄. "
                  "Animated GIF icons need Boost Level 1.", False)]))
 
 
@@ -4475,6 +5280,23 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     else:
         log.exception("Prefix command error: %s", error)
         msg = "Something went wrong. Try again."
+    if ctx.guild is not None:
+        try:
+            _state = load_state(ctx.guild.id)
+            if isinstance(error, commands.CheckFailure):
+                if should_log_denial(ctx.guild.id, ctx.author.id):
+                    await send_log(ctx.guild, _state, "Command denied",
+                                   f"<@{ctx.author.id}> tried to use `,{ctx.invoked_with}` but isn't "
+                                   "the bot owner or the server owner.",
+                                   actor=ctx.author,
+                                   channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
+            else:
+                await send_log(ctx.guild, _state, "Command error",
+                               f"`,{ctx.invoked_with}` failed: {type(error).__name__}.",
+                               actor=ctx.author,
+                               channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
+        except Exception:
+            pass
     try:
         await ctx.send(embed=rnk_error("Something went wrong", msg, user=ctx.author))
     except discord.DiscordException:

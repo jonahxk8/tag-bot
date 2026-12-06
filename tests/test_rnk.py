@@ -1,4 +1,4 @@
-"""Offline tests for rnk — no Discord token, no network needed.
+"""Offline tests for 🪄 (formerly rnk) — no Discord token, no network needed.
 
 Run:  python -m pytest tests/ -v
 """
@@ -536,8 +536,7 @@ def test_rnk_embed_title_description_footer_and_timestamp():
                           fields=[("Icons saved", "2", True)])
     assert embed.title == "Icon saved"
     assert embed.description == "`fugazi-1` is in the rotation."
-    assert "rnk" in embed.footer.text
-    assert "nk" in embed.footer.text
+    assert "🪄" in embed.footer.text
     assert "Requested by" in embed.footer.text
     assert embed.timestamp is not None
     assert embed.thumbnail.url == "https://cdn.example.com/avatar.png"
@@ -546,10 +545,20 @@ def test_rnk_embed_title_description_footer_and_timestamp():
     assert embed.fields[0].value == "2"
 
 
-def test_rnk_embed_without_user_has_plain_rnk_footer():
+def test_rnk_embed_without_user_has_plain_brand_footer():
     embed = bot.rnk_embed("Hello", "world")
-    assert embed.footer.text == "rnk"
+    assert embed.footer.text == "🪄"
     assert embed.timestamp is not None
+
+
+def test_branding_display_name_is_wand():
+    """User-facing branding is 🪄, not rnk: footers, denial text, webhook name."""
+    assert bot.LOG_WEBHOOK_NAME == "🪄"
+    assert "🪄" in bot.NOT_AUTHORIZED_MSG
+    assert "rnk" not in bot.NOT_AUTHORIZED_MSG
+    embed = bot.rnk_embed("Hello", "world", user=_FakeUser())
+    assert embed.footer.text.startswith("🪄 • Requested by")
+    assert bot.rnk_embed("Hello", "world").footer.text == "🪄"
 
 
 def test_rnk_error_embed_is_red_with_title():
@@ -566,7 +575,7 @@ def test_build_announce_embed_bronze_and_network_footer():
     assert embed.colour.value == 0x2B2D31  # invisible, not bronze
     assert embed.title == "Fugazi × /room"
     assert embed.description == "the $500 giveaway ends tonight"
-    assert embed.footer.text == "rnk network • from Fugazi"
+    assert embed.footer.text == "🪄 network • from Fugazi"
 
 
 def test_build_welcome_dm_embed_renders_placeholders_and_title():
@@ -579,7 +588,7 @@ def test_build_welcome_dm_embed_renders_placeholders_and_title():
     assert "<@111>" in embed.description
     assert "#144" in embed.description
     assert "/room" in embed.description
-    assert embed.footer.text == "rnk • Fugazi × /room"
+    assert embed.footer.text == "🪄 • Fugazi × /room"
     assert embed.colour.value == 0x2B2D31
     assert embed.thumbnail.url == "https://cdn.example.com/icon.png"
 
@@ -588,7 +597,7 @@ def test_build_welcome_dm_embed_unlinked_footer():
     rendered = bot.render_welcome_message(None, "<@1>", "nk", "Fugazi", 50, None)
     embed = bot.build_welcome_dm_embed("Fugazi", rendered, None)
     assert embed.title == "Welcome to Fugazi"
-    assert embed.footer.text == "rnk • Fugazi"
+    assert embed.footer.text == "🪄 • Fugazi"
     assert not embed.thumbnail.url
 
 
@@ -633,14 +642,14 @@ def test_build_welcome_dm_embed_role_footer():
     assert embed.colour.value == 0x2B2D31
     assert embed.title == "Welcome to Fugazi — Day Ones"
     assert "receiving this because" not in embed.footer.text
-    assert embed.footer.text == "rnk • Fugazi"
+    assert embed.footer.text == "🪄 • Fugazi"
 
 
 def test_build_welcome_dm_embed_role_footer_with_partner():
     embed = bot.build_welcome_dm_embed("Fugazi", "hi <@1>", "/room", role_name="female")
     assert embed.title == "Welcome to Fugazi — female"
     assert "receiving this because" not in embed.footer.text
-    assert embed.footer.text == "rnk • Fugazi × /room"
+    assert embed.footer.text == "🪄 • Fugazi × /room"
 
 
 def test_build_welcome_dm_embed_role_custom_footer_kept():
@@ -652,9 +661,9 @@ def test_build_welcome_dm_embed_role_custom_footer_kept():
 
 def test_build_welcome_dm_embed_custom_network_name_footer():
     embed = bot.build_welcome_dm_embed("Fugazi", "hi", "/room", network_name="My Net")
-    assert embed.footer.text == "rnk • My Net"
+    assert embed.footer.text == "🪄 • My Net"
     embed2 = bot.build_welcome_dm_embed("Fugazi", "hi", "/room")
-    assert embed2.footer.text == "rnk • Fugazi × /room"
+    assert embed2.footer.text == "🪄 • Fugazi × /room"
 
 
 def test_select_dm_template_highest_priority_wins():
@@ -1061,7 +1070,7 @@ def test_broadcast_warning_text():
 
 
 # ------------------------------------------------------------ authorization
-# Only Elijah (OWNER_ID) or the guild's owner may use rnk commands.
+# Only Elijah (OWNER_ID) or the guild's owner may use 🪄 commands.
 
 OWNER = 763299524789141525
 
