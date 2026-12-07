@@ -2555,9 +2555,227 @@ def test_autoping_fires_on_member_join(tmp_path, monkeypatch):
 def test_autoping_commands_registered():
     group = next((c for c in bot.tree.get_commands() if c.name == "autoping"), None)
     assert group is not None
-    assert {c.name for c in group.commands} == {"set", "enable", "disable", "status"}
+    assert {c.name for c in group.commands} == {"set", "enable", "disable", "status", "panel", "simulate"}
     prefix = bot.client.all_commands["autoping"]
-    assert {c.name for c in prefix.commands} == {"set", "enable", "disable", "status"}
+    assert {c.name for c in prefix.commands} == {"set", "enable", "disable", "status", "panel", "simulate"}
+
+
+# ------------------------------------------------- autoping panel/simulate --
+
+def test_autoping_panel_embed_shows_status():
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    state = _state_with_autoping(message="yo {user}!")
+    embed = bot.build_autoping_panel_embed(guild, state)
+    assert embed.title == "Autoping"
+    assert "Autoping: on" in embed.description
+    assert "Channel: #welcome" in embed.description
+    assert "Message: yo {user}!" in embed.description
+
+
+def test_autoping_panel_view_buttons_and_auth():
+    import asyncio
+    import discord
+    import types
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    view = bot.AutopingPanelView(guild)
+    selects = [c for c in view.children if isinstance(c, discord.ui.ChannelSelect)]
+    assert len(selects) == 1
+    assert "Set channel" in (selects[0].placeholder or "")
+    buttons = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
+    assert buttons == ["Set message", "Enable", "Disable", "Test"]
+    it_ok = _fake_interaction(OWNER, 111)
+    it_ok.guild = types.SimpleNamespace(id=111, owner_id=111)
+    assert asyncio.run(view.interaction_check(it_ok)) is True
+    it_no = _fake_interaction(555, 111)
+    it_no.guild = types.SimpleNamespace(id=999, owner_id=111)
+    assert asyncio.run(view.interaction_check(it_no)) is False
+    assert len(it_no.response.sent) == 1
+    _, kwargs = it_no.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "Only the bot owner and the server owner" in kwargs["embed"].description
+
+
+class _FakePanelResponse:
+    """Interaction response with edit_message (panel refresh) + send_message."""
+
+    def __init__(self):
+        self.sent = []
+        self.edited = []
+
+    async def send_message(self, *args, **kwargs):
+        self.sent.append((args, kwargs))
+
+    async def edit_message(self, *args, **kwargs):
+        self.edited.append((args, kwargs))
+
+
+def _fake_panel_interaction(guild, user, values=None):
+    import types
+    return types.SimpleNamespace(user=user, guild=guild,
+                                 response=_FakePanelResponse(),
+                                 data={"values": values or []})
+
+
+def _fake_panel_user(uid, name="NK"):
+    import types
+    return types.SimpleNamespace(id=uid, mention=f"<@{uid}>", name=name, bot=False,
+                                 display_avatar=types.SimpleNamespace(url="https://x/avatar.png"))
+
+
+def _panel_button(view, label):
+    import discord
+    return next(c for c in view.children
+                if isinstance(c, discord.ui.Button) and c.label == label)
+
+
+def test_autoping_panel_enable_disable_buttons(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    state = _state_with_autoping()
+    bot.autoping_state(state)["enabled"] = False
+    bot.save_state(111, state)
+    view = bot.AutopingPanelView(guild)
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER))
+    asyncio.run(_panel_button(view, "Enable").callback(it))
+    assert len(it.response.edited) == 1
+    assert bot.autoping_state(bot.load_state(111))["enabled"] is True
+    assert "Autoping: on" in it.response.edited[0][1]["embed"].description
+    asyncio.run(_panel_button(view, "Disable").callback(it))
+    assert bot.autoping_state(bot.load_state(111))["enabled"] is False
+    assert "Autoping: off" in it.response.edited[-1][1]["embed"].description
+
+
+def test_autoping_panel_channel_select_sets_channel(tmp_path, monkeypatch):
+    import asyncio
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    bot.save_state(111, bot.default_state())
+    view = bot.AutopingPanelView(guild)
+    sel = next(c for c in view.children if isinstance(c, discord.ui.ChannelSelect))
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["10"])
+    asyncio.run(sel.callback(it))
+    cfg = bot.autoping_state(bot.load_state(111))
+    assert cfg["channel_id"] == 10 and cfg["enabled"] is True
+    assert len(it.response.edited) == 1
+    assert "Autoping: on" in it.response.edited[0][1]["embed"].description
+
+
+def test_autoping_panel_test_button_sends_ping(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    bot.save_state(111, _state_with_autoping())
+    view = bot.AutopingPanelView(guild)
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER))
+    asyncio.run(_panel_button(view, "Test").callback(it))
+    assert len(channel.sent) == 1
+    assert channel.sent[0][0] == f"<@{OWNER}>"  # the clicker gets pinged
+    assert len(it.response.sent) == 1
+    _, kwargs = it.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "Test sent" in kwargs["embed"].title
+
+
+def test_simulate_sends_ping_without_touching_dm_state():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert (result, was_disabled) == ("sent", False)
+    assert len(channel.sent) == 1
+    assert channel.sent[0][1].description == "<@5> welcome to Fugazi!"
+    # Pure test ping: no welcome-DM queueing, no sent-once records.
+    assert bot.dm_state(state)["sent"] == {}
+    assert bot.dm_state(state)["pending"] == {}
+    assert bot.autoping_state(state)["enabled"] is True
+
+
+def test_simulate_named_user():
+    import asyncio
+    import types
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    member.id = 7
+    member.mention = "<@7>"
+    member.name = "Amina"
+    state = _state_with_autoping()
+    result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert (result, was_disabled) == ("sent", False)
+    assert channel.sent[0][0] == "<@7>"
+    assert channel.sent[0][1].description == "<@7> welcome to Fugazi!"
+
+
+def test_simulate_works_when_disabled_preview_only():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    bot.autoping_state(state)["enabled"] = False
+    result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert (result, was_disabled) == ("sent", True)  # preview even when off
+    assert len(channel.sent) == 1
+    assert bot.autoping_state(state)["enabled"] is False  # still off afterwards
+
+
+def test_simulate_no_channel():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = bot.default_state()
+    bot.autoping_state(state)["enabled"] = False  # no channel set
+    result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert (result, was_disabled) == ("no_channel", True)
+    assert channel.sent == []
+
+
+def test_simulate_skips_bots():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild, is_bot=True)
+    state = _state_with_autoping()
+    result, _ = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert result == "bot"
+    assert channel.sent == []
+
+
+def test_simulate_reply_text():
+    state = _state_with_autoping()
+    is_error, title, desc = bot.simulate_reply_text(state, "sent", False)
+    assert (is_error, title) == (False, "Test sent")
+    assert "Preview only" not in desc
+    _, _, desc = bot.simulate_reply_text(state, "sent", True)
+    assert "Preview only — autoping is off" in desc
+    is_error, title, _ = bot.simulate_reply_text(state, "no_channel", True)
+    assert (is_error, title) == (True, "No channel set")
+    is_error, title, _ = bot.simulate_reply_text(state, "failed", False)
+    assert (is_error, title) == (True, "Couldn't post")
+
+
+def test_member_like_prefers_real_member():
+    import types
+    guild = _fake_autoping_guild(_fake_autoping_channel())
+    real = _fake_autoping_member(guild)
+    guild.get_member = lambda uid: real if uid == 5 else None
+    user = types.SimpleNamespace(id=5, mention="<@5>", name="NK",
+                                 display_avatar=None, bot=False)
+    assert bot._member_like(user, guild) is real
+    user2 = types.SimpleNamespace(id=9, mention="<@9>", name="Ghost",
+                                  display_avatar=None, bot=False)
+    like = bot._member_like(user2, guild)
+    assert (like.mention, like.name) == ("<@9>", "Ghost")
 
 
 def test_autoping_status_lines_show_channel_and_message():
@@ -2576,3 +2794,276 @@ def test_dm_summary_lines_include_autoping():
     lines = bot._dm_summary_lines(guild, state)
     assert len(lines) <= 6
     assert any(line.startswith("Autoping:") for line in lines)
+
+
+# --------------------------------------- welcome DM: wait for roles --------
+
+def test_welcome_dm_wait_off_by_default():
+    state = bot.default_state()
+    assert bot.welcome_dm_wait_enabled(state) is False
+    assert state["welcome_dm_pending"] == {}
+    assert state["welcome_dm_sent"] == {}
+    assert bot.welcome_dm_status_line(state) == "Wait for roles: off — DM sends right on join"
+
+
+def test_welcome_dm_wait_status_line_on():
+    state = bot.default_state()
+    state["welcome_dm_wait_for_roles"] = True
+    state["welcome_dm_pending"] = {"5": {"at": "2026-12-06T00:00:00+00:00", "joined_at": None}}
+    assert bot.welcome_dm_status_line(state) == (
+        "Wait for roles: on — DM sends when they pick a role (waiting: 1)")
+
+
+def test_old_state_file_loads_with_wait_defaults(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    (tmp_path / "123.json").write_text(json.dumps({"icons": [], "running": False}))
+    loaded = bot.load_state(123)
+    assert loaded["welcome_dm_wait_for_roles"] is False
+    assert loaded["welcome_dm_pending"] == {}
+    assert loaded["welcome_dm_sent"] == {}
+
+
+def test_member_has_non_everyone_role():
+    import types
+    guild = types.SimpleNamespace(id=111, name="Fugazi")
+    everyone = types.SimpleNamespace(id=111, name="@everyone")
+    member = types.SimpleNamespace(guild=guild, roles=[everyone])
+    assert bot.member_has_non_everyone_role(member) is False
+    member2 = types.SimpleNamespace(guild=guild, roles=[everyone, _FakeRole(10, "Verified")])
+    assert bot.member_has_non_everyone_role(member2) is True
+    # Name-only @everyone (no matching guild id) is still excluded.
+    member3 = types.SimpleNamespace(guild=None, roles=[_FakeRole(999, "@everyone")])
+    assert bot.member_has_non_everyone_role(member3) is False
+    member4 = types.SimpleNamespace(guild=guild, roles=[])
+    assert bot.member_has_non_everyone_role(member4) is False
+
+
+def test_queue_waiting_welcome_dm_dedups():
+    state = bot.default_state()
+    assert bot.queue_waiting_welcome_dm(state, 5) is True
+    assert bot.queue_waiting_welcome_dm(state, 5) is False  # already waiting
+    assert len(state["welcome_dm_pending"]) == 1
+    state["welcome_dm_sent"] = {"6": {"at": "2026-12-06T00:00:00+00:00"}}
+    assert bot.queue_waiting_welcome_dm(state, 6) is False  # already sent
+
+
+def test_expire_waiting_welcome_dms_after_72h():
+    from datetime import datetime, timedelta, timezone
+    state = bot.default_state()
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    state["welcome_dm_pending"] = {
+        "5": {"at": (now - timedelta(hours=73)).isoformat(), "joined_at": None},
+        "6": {"at": (now - timedelta(hours=71)).isoformat(), "joined_at": None},
+    }
+    expired = bot.expire_waiting_welcome_dms(state, now)
+    assert expired == [5]
+    assert "5" not in state["welcome_dm_pending"]
+    assert "6" in state["welcome_dm_pending"]
+
+
+class _FakeWaitMember:
+    """A member whose DMs can be inspected: .sent collects embeds."""
+    def __init__(self, guild, roles=None, is_bot=False, user_id=5):
+        self.guild = guild
+        self.roles = list(roles or [])
+        self.bot = is_bot
+        self.id = user_id
+        self.mention = f"<@{user_id}>"
+        self.name = "NK"
+        self.joined_at = None
+        self.sent = []
+
+    async def send(self, embed=None, **kwargs):
+        self.sent.append(embed)
+        return None
+
+
+def _fake_wait_guild(member=None):
+    import types
+    guild = types.SimpleNamespace(
+        id=111, name="Fugazi", member_count=142, icon=None,
+        roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified"),
+               _FakeRole(20, "Day Ones")],
+        get_channel=lambda cid: None,
+        get_member=lambda uid: member if member is not None and member.id == uid else None)
+    return guild
+
+
+def _state_wait_on(**kw):
+    state = bot.default_state()
+    state["welcome_dm_enabled"] = True
+    state["welcome_dm_wait_for_roles"] = True
+    state.update(kw)
+    return state
+
+
+def test_join_wait_on_queues_without_sending(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    bot.save_state(111, _state_wait_on())
+    asyncio.run(bot.on_member_join(member))
+    assert member.sent == []  # nothing sent on join
+    saved = bot.load_state(111)
+    assert "5" in saved["welcome_dm_pending"]
+    assert saved["welcome_dm_sent"] == {}
+
+
+def test_join_wait_off_sends_instantly(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    state = bot.default_state()
+    state["welcome_dm_enabled"] = True  # wait stays off (default)
+    bot.save_state(111, state)
+    asyncio.run(bot.on_member_join(member))
+    assert len(member.sent) == 1
+    assert "Fugazi" in member.sent[0].description
+    assert "<@5>" in member.sent[0].description
+    assert "5" in bot.load_state(111)["welcome_dm_sent"]
+
+
+def test_join_wait_on_skips_bots(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[], is_bot=True)
+    bot.save_state(111, _state_wait_on())
+    asyncio.run(bot.on_member_join(member))
+    assert member.sent == []
+    assert bot.load_state(111)["welcome_dm_pending"] == {}
+
+
+def test_join_wait_on_member_with_role_sends_now(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    bot.save_state(111, _state_wait_on())
+    asyncio.run(bot.on_member_join(member))
+    assert len(member.sent) == 1  # already has a role — no reason to wait
+
+
+def test_first_role_gain_sends_waiting_welcome_dm(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    bot.save_state(111, _state_wait_on())
+    asyncio.run(bot.on_member_join(member))
+    assert member.sent == []
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    after.sent = member.sent  # same member, same DM inbox
+    asyncio.run(bot.on_member_update(before, after))
+    assert len(after.sent) == 1
+    saved = bot.load_state(111)
+    assert saved["welcome_dm_pending"] == {}
+    assert "5" in saved["welcome_dm_sent"]
+
+
+def test_second_role_gain_does_not_resend(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    bot.save_state(111, _state_wait_on())
+    asyncio.run(bot.on_member_join(member))
+    inbox = member.sent
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    after.sent = inbox
+    asyncio.run(bot.on_member_update(before, after))
+    assert len(inbox) == 1
+    # Second role gain — must not send again.
+    before2 = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    after2 = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified"), _FakeRole(20, "Day Ones")])
+    after2.sent = inbox
+    asyncio.run(bot.on_member_update(before2, after2))
+    assert len(inbox) == 1
+
+
+def test_role_gain_without_pending_sends_nothing(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    bot.save_state(111, _state_wait_on())
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    after.sent = member.sent
+    asyncio.run(bot.on_member_update(before, after))
+    assert member.sent == []  # never joined while wait was on — nothing pending
+
+
+def test_waiting_welcome_dm_expires_after_72h_on_role_gain(tmp_path, monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_wait_guild()
+    member = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    state = _state_wait_on()
+    old = (datetime.now(timezone.utc) - timedelta(hours=73)).isoformat()
+    state["welcome_dm_pending"] = {"5": {"at": old, "joined_at": None}}
+    bot.save_state(111, state)
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    after.sent = member.sent
+    asyncio.run(bot.on_member_update(before, after))
+    assert member.sent == []  # expired — no DM
+    assert bot.load_state(111)["welcome_dm_pending"] == {}
+
+
+def test_resume_sends_to_member_who_already_has_a_role(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    guild = _fake_wait_guild(member)
+    member.guild = guild
+    state = _state_wait_on()
+    state["welcome_dm_pending"] = {"5": {"at": "2026-12-06T00:00:00+00:00", "joined_at": None}}
+    bot.save_state(111, state)
+    asyncio.run(bot._resume_pending_for_guild(guild))
+    assert len(member.sent) == 1
+    assert bot.load_state(111)["welcome_dm_pending"] == {}
+
+
+def test_resume_keeps_pending_for_member_with_no_role(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone")])
+    guild = _fake_wait_guild(member)
+    member.guild = guild
+    state = _state_wait_on()
+    state["welcome_dm_pending"] = {"5": {"at": "2026-12-06T00:00:00+00:00", "joined_at": None}}
+    bot.save_state(111, state)
+    asyncio.run(bot._resume_pending_for_guild(guild))
+    assert member.sent == []
+    assert "5" in bot.load_state(111)["welcome_dm_pending"]
+
+
+def test_welcome_dm_wait_commands_registered():
+    welcome = next((c for c in bot.tree.get_commands() if c.name == "welcome"), None)
+    assert welcome is not None
+    dm_group = next((c for c in welcome.commands if c.name == "dm"), None)
+    assert dm_group is not None
+    assert {c.name for c in dm_group.commands} == {
+        "set", "show", "preview", "enable", "disable", "test", "clear", "wait"}
+    prefix = bot.client.all_commands["welcome"]
+    assert {c.name for c in prefix.commands} == {"dm"}
+    dm_prefix = next(c for c in prefix.commands if c.name == "dm")
+    assert {c.name for c in dm_prefix.commands} == {"wait"}
+
+
+def test_dm_config_lines_show_welcome_dm_wait():
+    guild = _FakeGuild([_FakeRole(10, "Verified")])
+    state = bot.default_state()
+    state["welcome_dm_enabled"] = True
+    state["welcome_dm_wait_for_roles"] = True
+    lines = bot._dm_config_lines(guild, state)
+    joined = "\n".join(lines)
+    assert "Welcome DM: on" in joined
+    assert "Wait for roles: on" in joined

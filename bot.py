@@ -832,6 +832,68 @@ def default_welcome_message(partner_name) -> str:
     return base
 
 
+# --------------------------------------- welcome DM: wait for roles (pure) --
+# The legacy /welcome dm can wait until a new member picks a role in
+# onboarding instead of sending right on join. Pure helpers, offline-testable.
+
+def welcome_dm_wait_enabled(state: dict) -> bool:
+    """True when the welcome DM waits for the member's first role."""
+    return bool((state or {}).get("welcome_dm_wait_for_roles"))
+
+
+def welcome_dm_status_line(state: dict) -> str:
+    """One short line for /welcome dm show, /dmsetup and /dmconfig."""
+    if welcome_dm_wait_enabled(state):
+        pending = len((state or {}).get("welcome_dm_pending") or {})
+        return (f"Wait for roles: on — DM sends when they pick a role "
+                f"(waiting: {pending})")
+    return "Wait for roles: off — DM sends right on join"
+
+
+def member_has_non_everyone_role(member) -> bool:
+    """True when the member has any role other than @everyone.
+    @everyone's ID is the guild's ID, and its name is '@everyone' —
+    either check excludes it, so fakes with only one of the two set
+    still work."""
+    guild_id = getattr(getattr(member, "guild", None), "id", None)
+    for role in (getattr(member, "roles", None) or []):
+        role_id = getattr(role, "id", None)
+        if guild_id is not None and role_id is not None and int(role_id) == int(guild_id):
+            continue
+        if getattr(role, "name", None) == "@everyone":
+            continue
+        return True
+    return False
+
+
+def queue_waiting_welcome_dm(state: dict, user_id: int, joined_at=None,
+                             now: datetime = None) -> bool:
+    """Queue a waiting welcome DM. Returns False if the member already
+    got one (sent-once) or is already waiting — never queues twice."""
+    pending = state.setdefault("welcome_dm_pending", {})
+    sent = state.get("welcome_dm_sent") or {}
+    if str(int(user_id)) in sent or str(int(user_id)) in pending:
+        return False
+    pending[str(int(user_id))] = {
+        "at": (now or datetime.now(timezone.utc)).isoformat(),
+        "joined_at": (joined_at.isoformat() if isinstance(joined_at, datetime)
+                      else joined_at),
+    }
+    return True
+
+
+def expire_waiting_welcome_dms(state: dict, now: datetime = None) -> list:
+    """Drop waiting welcome DMs older than the role-gated timeout
+    (72h). Returns the expired user IDs (as ints)."""
+    pending = state.get("welcome_dm_pending") or {}
+    return expire_pending_entries(pending, now or datetime.now(timezone.utc),
+                                  DM_DEFAULT_TIMEOUT_HOURS)
+
+
+def welcome_dm_already_sent(state: dict, user_id: int) -> bool:
+    return str(int(user_id)) in ((state or {}).get("welcome_dm_sent") or {})
+
+
 # ------------------------------------------------------------- autoping -----
 # Ping a new member in a channel when they join. Separate from
 # welcome DMs (those go to the member's DMs) — both can be on at
@@ -1077,6 +1139,18 @@ def default_state() -> dict:
         # Custom join DMs
         "welcome_dm_enabled": False,  # default OFF — opt in with /welcome dm enable
         "welcome_dm_message": None,   # custom template, or None = default
+        # Wait for onboarding roles: when True, the legacy welcome DM
+        # is NOT sent on join — it waits until the member gains their
+        # first non-@everyone role (onboarding). Default False = the
+        # old instant-on-join behaviour, unchanged.
+        "welcome_dm_wait_for_roles": False,
+        # str(user_id) -> {"at": ISO, "joined_at": ISO|None} — members
+        # waiting for their first role before the welcome DM sends.
+        "welcome_dm_pending": {},
+        # str(user_id) -> {"at": ISO} — legacy welcome DMs already
+        # sent once. Separate from dm["sent"] (role-gated DMs): the
+        # two systems are independent and may both send.
+        "welcome_dm_sent": {},
         # Autoping: ping new members in a channel when they join
         # (off by default — /autoping set #channel turns it on)
         "autoping": default_autoping_state(),
@@ -1833,7 +1907,8 @@ def build_help_embed(user):
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/dmsetup` — pick roles, templates, timeout\n"
                  "`/welcome dm set <message>` then `/welcome dm enable`\n"
-                 "`/autoping set #channel` — ping new members in a channel", False),
+                 "`/welcome dm wait on` — hold the DM until they pick a role\n"
+                 "`/autoping panel` — setup panel • `/autoping simulate` — test ping", False),
                 ("Mass DMs", "`/dmall <message>` or `/dmrole @role <message>`\n"
                  "Confirm first — the other owner approves in DM (Elijah bypasses)", False),
                 ("Logs", "`/logwebhook status` — logs go through 🪄's own webhook\n"
@@ -2407,7 +2482,34 @@ async def welcome_dm_show(interaction: discord.Interaction):
         user=interaction.user,
         fields=[("Status", "on" if state.get("welcome_dm_enabled") else "off (default)", True),
                 ("Message", "custom" if custom else "default", True),
+                ("Wait for roles", "on — sends when they pick a role"
+                 if welcome_dm_wait_enabled(state)
+                 else "off — sends right on join", True),
                 ("Text", template, False)]), ephemeral=True)
+
+
+@welcome_dm.command(name="wait", description="Wait for a new member to pick a role before sending the welcome DM")
+@app_commands.describe(mode="on = DM sends when they pick their first role, off = DM sends right on join")
+@app_commands.choices(mode=[app_commands.Choice(name="on", value="on"),
+                            app_commands.Choice(name="off", value="off")])
+@_slash_authorized()
+async def welcome_dm_wait(interaction: discord.Interaction, mode: str):
+    state = _state(interaction)
+    state["welcome_dm_wait_for_roles"] = (mode == "on")
+    save_state(interaction.guild_id, state)
+    if mode == "on":
+        desc = ("The welcome DM will wait — new members get it when they "
+                "pick their first role in onboarding. If they never pick "
+                "one, it expires after 72h.")
+        title = "Welcome DM waits for roles"
+    else:
+        desc = "The welcome DM sends right when a new member joins, as before."
+        title = "Welcome DM sends on join"
+    await send_log(interaction.guild, state, title, desc,
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await interaction.response.send_message(embed=rnk_success(
+        title, desc, user=interaction.user), ephemeral=True)
 
 
 @welcome_dm.command(name="preview", description="Preview the welcome DM rendered for you")
@@ -2767,8 +2869,28 @@ def _expire_pending_for_guild(guild, state) -> list:
 
 async def _resume_pending_for_guild(guild):
     """On startup: expire old pending entries, then re-check members who
-    already have an eligible role and queue their DM."""
+    already have an eligible role and queue their DM. Legacy welcome
+    DMs waiting for a first role resume too: expired ones are dropped,
+    members who already picked a role get the DM now."""
     state = load_state(guild.id)
+    if state.get("welcome_dm_enabled") and welcome_dm_wait_enabled(state):
+        expired = expire_waiting_welcome_dms(state)
+        if expired:
+            save_state(guild.id, state)
+            await _log_dm(guild, state, "Pending welcome DMs expired",
+                          f"{len(expired)} waiting welcome DM(s) expired after 72h "
+                          "without picking a role.", AMBER)
+        for uid_str in list((state.get("welcome_dm_pending") or {})):
+            member = guild.get_member(int(uid_str))
+            if member is None:
+                (state.get("welcome_dm_pending") or {}).pop(uid_str, None)
+                continue
+            if welcome_dm_already_sent(state, member.id):
+                (state.get("welcome_dm_pending") or {}).pop(uid_str, None)
+                continue
+            if member_has_non_everyone_role(member):
+                await _send_legacy_welcome_dm(guild, state, member)
+        save_state(guild.id, state)
     dm = dm_state(state)
     if not (dm.get("eligible_roles") or dm.get("required_roles")):
         return
@@ -2790,17 +2912,19 @@ async def _resume_pending_for_guild(guild):
     save_state(guild.id, state)
 
 
-async def _send_autoping(guild, state, member) -> str:
+async def _send_autoping(guild, state, member, *, force: bool = False) -> str:
     """Ping a new member in the autoping channel. Returns 'sent',
     'disabled', 'no_channel', 'bot' or 'failed'. Bots are skipped.
     The mention goes in the message content so it actually pings,
     and the same text rides in an invisible embed with the member's
     avatar as thumbnail. A deleted/unreachable channel is logged
-    via the log channel and never crashes."""
+    via the log channel and never crashes. force=True is for
+    /autoping simulate (and the panel Test button): it posts the
+    ping even when autoping is off, as a preview only."""
     if getattr(member, "bot", False):
         return "bot"
     cfg = autoping_state(state)
-    if not cfg.get("enabled"):
+    if not cfg.get("enabled") and not force:
         return "disabled"
     channel_id = cfg.get("channel_id")
     if not channel_id:
@@ -2836,6 +2960,142 @@ async def _send_autoping(guild, state, member) -> str:
     return "sent"
 
 
+async def simulate_autoping(guild, state, member):
+    """Test ping exactly as if `member` had just joined. Returns
+    (result, was_disabled): the same result codes as _send_autoping,
+    plus whether autoping was off at the time (a simulate is a preview
+    only — it never queues a welcome DM, never touches sent-once
+    records, and never changes the enabled flag)."""
+    was_disabled = not autoping_state(state).get("enabled")
+    result = await _send_autoping(guild, state, member, force=True)
+    return result, was_disabled
+
+
+def simulate_reply_text(state, result, was_disabled):
+    """(is_error, title, description) for a simulate/test outcome.
+    Shared by the panel Test button, /autoping simulate and
+    ,autoping simulate — same wording everywhere."""
+    channel_id = autoping_state(state).get("channel_id")
+    if result == "sent":
+        desc = f"Test ping sent in <#{channel_id}>."
+        if was_disabled:
+            desc += " Preview only — autoping is off, real joins won't ping."
+        return False, "Test sent", desc
+    if result == "no_channel":
+        return True, "No channel set", "Pick a channel first — `/autoping set #channel`."
+    if result == "bot":
+        return True, "Can't test a bot", "Pick a real member to simulate."
+    return True, "Couldn't post", f"Check I can send messages in <#{channel_id}>."
+
+
+def _member_like(user, guild):
+    """A member-shaped stand-in for a User: /autoping simulate
+    targets a User, but _send_autoping only reads .mention, .name,
+    .display_avatar, .bot and .guild. Prefers the real Member when
+    the bot can see one."""
+    import types
+    get_member = getattr(guild, "get_member", None)
+    member = get_member(user.id) if callable(get_member) else None
+    if member is not None:
+        return member
+    return types.SimpleNamespace(
+        mention=user.mention, name=user.name,
+        display_avatar=getattr(user, "display_avatar", None),
+        bot=getattr(user, "bot", False), guild=guild,
+        roles=[], joined_at=None)
+
+
+def build_autoping_panel_embed(guild, state, user=None):
+    """The /autoping panel embed: current status, nothing else.
+    Short lines, same invisible style as every other reply."""
+    lines = _autoping_status_lines(guild, state)
+    lines.append("Buttons below: set channel / message, on / off, test it.")
+    return rnk_status("Autoping", "\n".join(lines), user=user)
+
+
+async def _send_legacy_welcome_dm(guild, state, member) -> str:
+    """Send the legacy /welcome dm to one member, once. Returns
+    'sent', 'closed' (DMs closed — no retry), 'failed' or
+    'already_sent'. Records the send in state['welcome_dm_sent']
+    (separate from the role-gated dm['sent'] — the two systems are
+    independent and may both send). Pops any waiting entry on sent
+    or closed; a transient failure keeps it waiting so a later role
+    gain or restart can retry. Never raises."""
+    if welcome_dm_already_sent(state, member.id):
+        return "already_sent"
+    partner_guild = _partner_guild(state)
+    partner_name = _partner_name(state)
+    template = state.get("welcome_dm_message") or default_welcome_message(partner_name)
+    text = render_welcome_message(template, member.mention, member.name,
+                                  guild.name, guild.member_count or 0,
+                                  partner_name)
+    if partner_guild is not None:
+        try:
+            invite_url = await _make_partner_invite(partner_guild)
+        except Exception:
+            invite_url = None
+        if invite_url:
+            text += f"\nJoin our partner server {partner_name} here: {invite_url}"
+    icon_url = guild.icon.url if getattr(guild, "icon", None) else None
+    try:
+        await member.send(embed=build_welcome_dm_embed(
+            guild.name, text, partner_name, icon_url,
+            network_name=_network_name(state, guild.name)))
+    except discord.Forbidden:
+        log.info("Guild %s: could not DM new member %s (DMs closed)", guild.id, member.id)
+        (state.get("welcome_dm_pending") or {}).pop(str(member.id), None)
+        save_state(guild.id, state)
+        await _log_dm(guild, state, "DM not delivered — DMs closed",
+                      f"<@{member.id}> has DMs closed, so the welcome DM was not sent. No retry.",
+                      AMBER, actor=member)
+        return "closed"
+    except discord.DiscordException as e:
+        log.info("Guild %s: welcome DM to %s failed (%s)", guild.id, member.id, e)
+        await _log_dm(guild, state, "Welcome DM failed",
+                      f"DM to <@{member.id}> failed ({e}).", AMBER, actor=member)
+        return "failed"
+    (state.setdefault("welcome_dm_sent", {}))[str(member.id)] = {
+        "at": datetime.now(timezone.utc).isoformat()}
+    (state.get("welcome_dm_pending") or {}).pop(str(member.id), None)
+    save_state(guild.id, state)
+    await _log_dm(guild, state, "Welcome DM sent",
+                  f"<@{member.id}> got the welcome DM.", actor=member)
+    return "sent"
+
+
+async def _maybe_send_waiting_welcome_dm(before: discord.Member,
+                                         after: discord.Member) -> str:
+    """On a role gain: if the legacy welcome DM is waiting for this
+    member's first role, send it now. Returns a status string:
+    'sent', 'closed', 'failed', 'already_sent', 'not_pending',
+    'no_role_gain', 'no_role', 'expired', 'off' or 'bot'. Never
+    raises — the role-gated handler below still runs afterwards,
+    so both systems may send for the same role gain."""
+    if after.bot:
+        return "bot"
+    guild = after.guild
+    state = load_state(guild.id)
+    if not state.get("welcome_dm_enabled") or not welcome_dm_wait_enabled(state):
+        return "off"
+    pending = state.get("welcome_dm_pending") or {}
+    if str(after.id) not in pending:
+        return "not_pending"
+    expired = expire_waiting_welcome_dms(state)
+    if int(after.id) in expired:
+        save_state(guild.id, state)
+        await _log_dm(guild, state, "Welcome DM expired",
+                      f"<@{after.id}>'s waiting welcome DM expired after 72h "
+                      "without them picking a role.", AMBER, actor=after)
+        return "expired"
+    before_ids = {int(r.id) for r in getattr(before, "roles", [])}
+    after_ids = {int(r.id) for r in getattr(after, "roles", [])}
+    if not (after_ids - before_ids):
+        return "no_role_gain"
+    if not member_has_non_everyone_role(after):
+        return "no_role"
+    return await _send_legacy_welcome_dm(guild, state, after)
+
+
 @client.event
 async def on_member_join(member: discord.Member):
     """Role-gated DMs (Option A pending queue) + legacy welcome DMs.
@@ -2843,7 +3103,9 @@ async def on_member_join(member: discord.Member):
     configured, the member goes into the pending queue; if they already
     have an eligible role (and meet the required roles, if set) they get
     the DM right away (via the queue). Otherwise, if the legacy
-    /welcome dm system is on, they get that DM immediately as before.
+    /welcome dm system is on, they get that DM immediately as before —
+    unless 'wait for roles' is on, in which case the DM is queued and
+    only sends once they pick their first role in onboarding.
     Never crashes, never DMs twice."""
     if member.bot:
         return
@@ -2878,49 +3140,48 @@ async def on_member_join(member: discord.Member):
                           f"<@{member.id}> joined and is waiting for the required roles.",
                           actor=member)
         return
-    # Legacy path — unchanged behaviour.
+    # Legacy path — instant by default; queued when 'wait for roles'
+    # is on (the DM only sends once they pick their first role).
     if not state.get("welcome_dm_enabled"):
         return
-    partner_guild = _partner_guild(state)
-    # Stored partner name (from the invite at link time), so the DM
-    # still mentions the partner even before 🪄 joins it. A fresh
-    # invite to the partner is only made when 🪄 is actually in it.
-    partner_name = _partner_name(state)
-    template = state.get("welcome_dm_message") or default_welcome_message(partner_name)
-    text = render_welcome_message(template, member.mention, member.name,
-                                  guild.name, guild.member_count or 0,
-                                  partner_name)
-    if partner_guild is not None:
-        try:
-            invite_url = await _make_partner_invite(partner_guild)
-        except Exception:
-            invite_url = None
-        if invite_url:
-            text += f"\nJoin our partner server {partner_name} here: {invite_url}"
-    icon_url = guild.icon.url if getattr(guild, "icon", None) else None
-    try:
-        await member.send(embed=build_welcome_dm_embed(
-            guild.name, text, partner_name, icon_url,
-            network_name=_network_name(state, guild.name)))
-        await _log_dm(guild, state, "Welcome DM sent",
-                      f"<@{member.id}> got the welcome DM.", actor=member)
-    except discord.Forbidden:
-        log.info("Guild %s: could not DM new member %s (DMs closed)", guild.id, member.id)
-        await _log_dm(guild, state, "DM not delivered — DMs closed",
-                      f"<@{member.id}> has DMs closed, so the welcome DM was not sent. No retry.",
-                      AMBER, actor=member)
-    except discord.DiscordException as e:
-        log.info("Guild %s: welcome DM to %s failed (%s)", guild.id, member.id, e)
-        await _log_dm(guild, state, "Welcome DM failed",
-                      f"DM to <@{member.id}> failed ({e}).", AMBER, actor=member)
+    if welcome_dm_wait_enabled(state):
+        expired = expire_waiting_welcome_dms(state)
+        if expired:
+            save_state(guild.id, state)
+            await _log_dm(guild, state, "Pending welcome DMs expired",
+                          f"{len(expired)} waiting welcome DM(s) expired after 72h "
+                          "without picking a role.", AMBER)
+        if welcome_dm_already_sent(state, member.id):
+            return
+        if member_has_non_everyone_role(member):
+            # Already has a role (e.g. assigned on join) — send now.
+            await _send_legacy_welcome_dm(guild, state, member)
+            return
+        if queue_waiting_welcome_dm(state, member.id,
+                                    getattr(member, "joined_at", None)):
+            save_state(guild.id, state)
+            await _log_dm(guild, state, "Welcome DM queued — waiting for roles",
+                          f"<@{member.id}> joined — welcome DM will send once "
+                          "they pick a role in onboarding.", actor=member)
+        return
+    await _send_legacy_welcome_dm(guild, state, member)
 
 
 @client.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     """When an eligible role appears (and required roles, if set, are
-    all met), send the DM (sent-once dedup)."""
+    all met), send the DM (sent-once dedup). The legacy welcome DM
+    runs first when it's waiting for the member's first role — the
+    two systems are independent, so both may send for the same role
+    gain."""
     if after.bot:
         return
+    # Legacy welcome DM waiting for onboarding roles — independent
+    # of the role-gated system below; never blocks it.
+    try:
+        await _maybe_send_waiting_welcome_dm(before, after)
+    except Exception:
+        pass
     guild = after.guild
     state = load_state(guild.id)
     dm = dm_state(state)
@@ -3033,6 +3294,7 @@ def _dm_config_lines(guild, state) -> list:
             tpl_req.append(f"{label}: needs all of " + ", ".join(f"<@&{r}>" for r in req))
     lines = [
         f"Paused: {'yes' if dm.get('paused') else 'no'}",
+        f"Welcome DM: {'on' if state.get('welcome_dm_enabled') else 'off'} • {welcome_dm_status_line(state)}",
         f"Eligible roles ({len(roles)}): " + (", ".join(roles) if roles else "none set"),
         f"Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
         f"Template needs: " + ("; ".join(tpl_req) if tpl_req else "none"),
@@ -3162,6 +3424,128 @@ class _AuthorizedView(discord.ui.View):
         except Exception:
             pass
         return False
+
+
+class AutopingPanelView(_AuthorizedView):
+    """Live autoping control panel (AutoPing-style): Set channel,
+    Set message, Enable, Disable, Test. Every press refreshes the
+    panel embed so it always shows the current status. No timeout —
+    the panel stays live until the bot restarts. Only the bot owner
+    or the server owner can press anything (base-class check)."""
+    def __init__(self, guild):
+        super().__init__(timeout=None)
+        self.guild = guild
+        sel = discord.ui.ChannelSelect(
+            placeholder="Set channel — pick where new members get pinged",
+            channel_types=[discord.ChannelType.text],
+            custom_id="autoping_panel_channel")
+        sel.callback = self._on_pick_channel
+        self.add_item(sel)
+
+    def _panel_embed(self, user):
+        return build_autoping_panel_embed(self.guild, load_state(self.guild.id), user=user)
+
+    async def _refresh(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            embed=self._panel_embed(interaction.user), view=self)
+
+    async def _on_pick_channel(self, interaction: discord.Interaction):
+        channel = self._channel_select_values(interaction)
+        if channel is None:
+            return
+        state = load_state(self._guild_id(interaction))
+        cfg = autoping_state(state)
+        cfg["channel_id"] = channel.id
+        cfg["enabled"] = True
+        save_state(self._guild_id(interaction), state)
+        await send_log(self._guild(interaction), state, "Autoping set",
+                       f"New members will be pinged in {channel.mention}.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+        await self._refresh(interaction)
+
+    def _channel_select_values(self, interaction: discord.Interaction):
+        """The channel picked in the panel's ChannelSelect, or None.
+        Values arrive as Channel objects on interaction.data."""
+        values = (interaction.data or {}).get("values") or []
+        if not values:
+            return None
+        guild = self._guild(interaction)
+        get_channel = getattr(guild, "get_channel", None)
+        if callable(get_channel):
+            return get_channel(int(values[0]))
+        return None
+
+    @discord.ui.button(label="Set message", style=discord.ButtonStyle.secondary,
+                       custom_id="autoping_panel_message")
+    async def message_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(self._guild_id(interaction))
+        cfg = autoping_state(state)
+        current = cfg.get("message") or AUTOPING_DEFAULT_MESSAGE
+        guild = self._guild(interaction)
+
+        async def submit(it, value):
+            st = load_state(it.guild_id)
+            c = autoping_state(st)
+            try:
+                warning = validate_welcome_message(value)
+            except ValueError as e:
+                await it.response.send_message(
+                    embed=rnk_error("Invalid message", str(e), user=it.user), ephemeral=True)
+                return
+            c["message"] = value
+            save_state(it.guild_id, st)
+            await send_log(it.guild, st, "Autoping message updated",
+                           f"New autoping message: {value[:200]}",
+                           actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
+            desc = "Autoping message updated."
+            if warning:
+                desc += f"\n{warning}"
+            await it.response.send_message(
+                embed=rnk_success("Message updated", desc, user=it.user), ephemeral=True)
+
+        await interaction.response.send_modal(_TextModal(
+            "Autoping message", "Message — {user} {name} {server} {members}",
+            placeholder="{user} welcome to {server}!", default=current,
+            paragraph=True, on_submit=submit, guild=guild))
+
+    @discord.ui.button(label="Enable", style=discord.ButtonStyle.secondary,
+                       custom_id="autoping_panel_enable")
+    async def enable_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(self._guild_id(interaction))
+        cfg = autoping_state(state)
+        if not cfg.get("channel_id"):
+            await interaction.response.send_message(embed=rnk_error(
+                "No channel set", "Pick a channel first — use the dropdown above.",
+                user=interaction.user), ephemeral=True)
+            return
+        cfg["enabled"] = True
+        save_state(self._guild_id(interaction), state)
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Disable", style=discord.ButtonStyle.secondary,
+                       custom_id="autoping_panel_disable")
+    async def disable_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        state = load_state(self._guild_id(interaction))
+        autoping_state(state)["enabled"] = False
+        save_state(self._guild_id(interaction), state)
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Test", style=discord.ButtonStyle.primary,
+                       custom_id="autoping_panel_test")
+    async def test_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = self._guild(interaction)
+        state = load_state(self._guild_id(interaction))
+        result, was_disabled = await simulate_autoping(guild, state, interaction.user)
+        await self._reply_simulate(interaction, guild, state, result, was_disabled)
+
+    async def _reply_simulate(self, interaction, guild, state, result, was_disabled):
+        """Ephemeral reply for a panel Test press."""
+        is_error, title, desc = simulate_reply_text(state, result, was_disabled)
+        embed = (rnk_error(title, desc, user=interaction.user) if is_error
+                 else rnk_success(title, desc, user=interaction.user))
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 def set_eligible_roles(dm: dict, chosen) -> list:
@@ -3720,6 +4104,43 @@ async def autoping_status_slash(interaction: discord.Interaction):
         user=interaction.user), ephemeral=True)
 
 
+@autoping_group.command(name="panel", description="Post the autoping setup panel (channel, message, on/off, test)")
+@app_commands.describe(channel="Channel to post the panel in — current channel if empty")
+@_slash_dm_admin()
+async def autoping_panel_slash(interaction: discord.Interaction, channel: discord.TextChannel = None):
+    target = channel or interaction.channel
+    state = load_state(interaction.guild_id)
+    view = AutopingPanelView(interaction.guild)
+    try:
+        await target.send(embed=build_autoping_panel_embed(interaction.guild, state, user=interaction.user), view=view)
+    except discord.DiscordException:
+        await interaction.response.send_message(embed=rnk_error(
+            "Couldn't post the panel", f"Check I can send messages in {target.mention}.",
+            user=interaction.user), ephemeral=True)
+        return
+    await interaction.response.send_message(embed=rnk_success(
+        "Panel posted", f"Autoping panel is live in {target.mention}.",
+        user=interaction.user), ephemeral=True)
+
+
+@autoping_group.command(name="simulate", description="Test ping exactly as if a member had just joined")
+@app_commands.describe(user="Member to simulate — yourself if empty")
+@_slash_dm_admin()
+async def autoping_simulate_slash(interaction: discord.Interaction, user: discord.User = None):
+    target = _member_like(user or interaction.user, interaction.guild)
+    state = load_state(interaction.guild_id)
+    result, was_disabled = await simulate_autoping(interaction.guild, state, target)
+    await send_log(interaction.guild, state, "Autoping simulated",
+                   f"Test ping for {target.mention} — {result}."
+                   + (" Preview only — autoping is off." if was_disabled else ""),
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    is_error, title, desc = simulate_reply_text(state, result, was_disabled)
+    embed = (rnk_error(title, desc, user=interaction.user) if is_error
+             else rnk_success(title, desc, user=interaction.user))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 tree.add_command(autoping_group)
 
 
@@ -3729,7 +4150,8 @@ async def autoping_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, embed=rnk_info(
         "autoping",
         "Usage: `,autoping set #channel [message]` / `,autoping enable` / "
-        "`,autoping disable` / `,autoping status`",
+        "`,autoping disable` / `,autoping status` / `,autoping panel [#channel]` / "
+        "`,autoping simulate [@user]`",
         user=ctx.author))
 
 
@@ -3795,6 +4217,89 @@ async def autoping_status_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, embed=rnk_status(
         "Autoping", "\n".join(_autoping_status_lines(ctx.guild, state)),
         user=ctx.author))
+
+
+@autoping_prefix.command(name="panel")
+@_prefix_dm_admin()
+async def autoping_panel_prefix(ctx: commands.Context, channel: discord.TextChannel = None):
+    target = channel or ctx.channel
+    state = load_state(ctx.guild.id)
+    view = AutopingPanelView(ctx.guild)
+    try:
+        await target.send(embed=build_autoping_panel_embed(ctx.guild, state, user=ctx.author), view=view)
+    except discord.DiscordException:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Couldn't post the panel", f"Check I can send messages in {target.mention}.",
+            user=ctx.author))
+        return
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Panel posted", f"Autoping panel is live in {target.mention}.",
+        user=ctx.author))
+
+
+@autoping_prefix.command(name="simulate")
+@_prefix_dm_admin()
+async def autoping_simulate_prefix(ctx: commands.Context, user: discord.Member = None):
+    target = user or ctx.author
+    state = load_state(ctx.guild.id)
+    result, was_disabled = await simulate_autoping(ctx.guild, state, target)
+    await send_log(ctx.guild, state, "Autoping simulated",
+                   f"Test ping for {target.mention} — {result}."
+                   + (" Preview only — autoping is off." if was_disabled else ""),
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    is_error, title, desc = simulate_reply_text(state, result, was_disabled)
+    embed = (rnk_error(title, desc, user=ctx.author) if is_error
+             else rnk_success(title, desc, user=ctx.author))
+    await _prefix_reply(ctx, embed=embed)
+
+
+# ------------------------------------------------- prefix: welcome dm wait --
+# `,welcome dm wait on|off` — the prefix version of /welcome dm wait.
+# (The other /welcome dm commands are slash-only; only wait gets a
+# prefix form, since it's the one toggled from a phone in a hurry.)
+
+@client.group(name="welcome", invoke_without_command=True)
+@_prefix_dm_admin()
+async def welcome_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "welcome",
+        "Usage: `,welcome dm wait on` / `,welcome dm wait off`",
+        user=ctx.author))
+
+
+@welcome_prefix.group(name="dm", invoke_without_command=True)
+@_prefix_dm_admin()
+async def welcome_dm_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "welcome dm",
+        "Usage: `,welcome dm wait on` / `,welcome dm wait off`",
+        user=ctx.author))
+
+
+@welcome_dm_prefix.command(name="wait")
+@_prefix_dm_admin()
+async def welcome_dm_wait_prefix(ctx: commands.Context, mode: str = ""):
+    mode = (mode or "").strip().lower()
+    if mode not in ("on", "off"):
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Pick on or off", "Usage: `,welcome dm wait on` or `,welcome dm wait off`.",
+            user=ctx.author))
+        return
+    state = load_state(ctx.guild.id)
+    state["welcome_dm_wait_for_roles"] = (mode == "on")
+    save_state(ctx.guild.id, state)
+    if mode == "on":
+        desc = ("The welcome DM will wait — new members get it when they "
+                "pick their first role in onboarding. If they never pick "
+                "one, it expires after 72h.")
+        title = "Welcome DM waits for roles"
+    else:
+        desc = "The welcome DM sends right when a new member joins, as before."
+        title = "Welcome DM sends on join"
+    await send_log(ctx.guild, state, title, desc, actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await _prefix_reply(ctx, embed=rnk_success(title, desc, user=ctx.author))
 
 
 # -------------------------------------------------------- slash: dmroles ---
@@ -4647,6 +5152,8 @@ async def dmdata_forget_slash(interaction: discord.Interaction, user: discord.Me
     dm = dm_state(state)
     dm["sent"].pop(str(user.id), None)
     dm["pending"].pop(str(user.id), None)
+    (state.get("welcome_dm_sent") or {}).pop(str(user.id), None)
+    (state.get("welcome_dm_pending") or {}).pop(str(user.id), None)
     save_state(interaction.guild_id, state)
     await send_log(interaction.guild, state, "User forgotten",
                    f"Deleted {user.mention}'s sent and pending DM records. They can get a welcome DM again.",
@@ -4671,6 +5178,8 @@ async def dmdata_forget_prefix(ctx: commands.Context, user: discord.Member):
     dm = dm_state(state)
     dm["sent"].pop(str(user.id), None)
     dm["pending"].pop(str(user.id), None)
+    (state.get("welcome_dm_sent") or {}).pop(str(user.id), None)
+    (state.get("welcome_dm_pending") or {}).pop(str(user.id), None)
     save_state(ctx.guild.id, state)
     await send_log(ctx.guild, state, "User forgotten",
                    f"Deleted {user.mention}'s sent and pending DM records.",
