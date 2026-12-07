@@ -189,11 +189,13 @@ def is_authorized(user, guild) -> bool:
 #    its default permissions. The server owner is always an admin, and
 #    Elijah owns the servers 🪄 runs in, so both still see them. An
 #    admin who isn't Elijah or the owner still sees a command but is
-#    silently ignored by is_authorized() when they try it — no denial
-#    reply of any kind, only a log line. Prefix "," commands are
+#    totally ignored by is_authorized() when they try it — no denial
+#    reply of any kind, no log entry. Prefix "," commands are
 #    untouched by visibility (it does not apply to them the same
-#    way), and they are silently ignored for unauthorized users too:
-#    no DM, no channel reply, trigger message deleted when possible.
+#    way), and they are totally ignored for unauthorized users too:
+#    no DM, no channel reply, no log entry, and their message is
+#    NOT deleted — only Elijah's / the server owner's trigger
+#    message is ever deleted.
 
 # discord.enums.AppCommandPermissionType: role = 1, user = 2, channel = 3.
 _SLASH_PERM_TYPE_ROLE = 1
@@ -1442,25 +1444,10 @@ def _slash_authorized():
 
 async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
     """Global slash gate: EVERY / command goes through here first.
-    Unauthorized users are silently ignored — no denial embed, no DM,
-    no followup, in a server or in a DM. discord.py stays silent
-    when this returns False; the denial is only written to the log
-    channel below (rate-limited), never to the user."""
-    if is_authorized(interaction.user, interaction.guild):
-        return True
-    # Log the denial (rate-limited: one line per user per minute).
-    try:
-        guild = interaction.guild
-        if guild is not None and should_log_denial(guild.id, interaction.user.id):
-            state = load_state(guild.id)
-            await send_log(guild, state, "Command denied",
-                           f"<@{interaction.user.id}> tried to use a command but isn't "
-                           "the bot owner or the server owner.",
-                           actor=interaction.user,
-                           channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    except Exception:
-        pass
-    return False
+    Unauthorized users are totally ignored — no denial embed, no DM,
+    no followup, no log entry, in a server or in a DM. discord.py
+    stays silent when this returns False."""
+    return is_authorized(interaction.user, interaction.guild)
 
 
 tree.interaction_check = _tree_interaction_check
@@ -1468,8 +1455,9 @@ tree.interaction_check = _tree_interaction_check
 
 async def _prefix_global_check(ctx: commands.Context) -> bool:
     """Global "," prefix gate: every prefix command goes through here.
-    A False result raises CheckFailure, which on_command_error turns
-    into the denial embed."""
+    A False result raises CheckFailure, which on_command_error
+    totally ignores for unauthorized users (no reply, no log, no
+    delete of their message)."""
     return is_authorized(ctx.author, ctx.guild)
 
 
@@ -1482,14 +1470,11 @@ async def _prefix_reply(ctx: commands.Context, embed, view=None):
     when the bot can. If the invoker's DMs are closed, fall back to a
     short channel reply that deletes itself after 10 seconds (never
     with a view attached). Returns "dm" or "channel".
-    Unauthorized users are silently ignored: the trigger message is
-    still deleted when the bot can, but nothing is sent to them —
-    no DM, no channel reply. Returns "silent" for them."""
+    Unauthorized users are totally ignored: nothing is sent to them
+    and their trigger message is NOT deleted — other users' messages
+    are left alone entirely. Returns "silent" for them. Only an
+    authorized invoker's trigger message is ever deleted."""
     if not is_authorized(ctx.author, ctx.guild):
-        try:
-            await ctx.message.delete()
-        except Exception:
-            pass
         return "silent"
     try:
         await ctx.message.delete()
@@ -3672,21 +3657,8 @@ class _AuthorizedView(discord.ui.View):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """Only the bot owner or the server owner may press these buttons/selects.
-        Anyone else is silently ignored — no denial reply, only a log line."""
-        if is_authorized(interaction.user, self._guild(interaction)):
-            return True
-        try:
-            guild = self._guild(interaction)
-            if guild is not None and should_log_denial(guild.id, interaction.user.id):
-                state = load_state(guild.id)
-                await send_log(guild, state, "Button denied",
-                               f"<@{interaction.user.id}> tried to press a setup button but isn't "
-                               "the bot owner or the server owner.",
-                               actor=interaction.user,
-                               channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-        except Exception:
-            pass
-        return False
+        Anyone else is totally ignored — no denial reply, no log entry."""
+        return is_authorized(interaction.user, self._guild(interaction))
 
 
 class AutopingPanelView(_AuthorizedView):
@@ -5893,16 +5865,9 @@ class ApprovalView(discord.ui.View):
         self.guild_id, self.approval_id, self.approver_id = int(guild_id), approval_id, int(approver_id)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if int(interaction.user.id) == self.approver_id:
-            return True
-        try:
-            await interaction.response.send_message(
-                embed=rnk_error("Not allowed",
-                                "Only the person this approval was sent to can approve or deny it.",
-                                user=interaction.user), ephemeral=True)
-        except discord.DiscordException:
-            pass
-        return False
+        # Only the intended approver may tap. Anyone else is totally
+        # ignored — no reply, no log entry.
+        return int(interaction.user.id) == self.approver_id
 
     async def _decide(self, interaction: discord.Interaction, decision: str):
         guild = client.get_guild(self.guild_id)
@@ -6425,19 +6390,9 @@ async def on_guild_update(before, after):
 
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    # Unauthorized users are silently ignored — no denial embed, no DM,
-    # no followup. Only a rate-limited log line (guilds only).
+    # Unauthorized users are totally ignored — no denial embed, no DM,
+    # no followup, no log entry.
     if not is_authorized(interaction.user, interaction.guild):
-        try:
-            if interaction.guild is not None and should_log_denial(interaction.guild.id, interaction.user.id):
-                _state = load_state(interaction.guild.id)
-                await send_log(interaction.guild, _state, "Command denied",
-                               f"<@{interaction.user.id}> tried to use a command but isn't "
-                               "the bot owner or the server owner.",
-                               actor=interaction.user,
-                               channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
-        except Exception:
-            pass
         return
     title = "Something went wrong"
     if isinstance(error, app_commands.CheckFailure):
@@ -6480,30 +6435,13 @@ async def help_prefix(ctx: commands.Context):
 
 @client.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    # Silent ignore for unauthorized users — this is the bug fix:
-    # CommandNotFound fires BEFORE the global auth check, so anyone
-    # typing `,anything` (in a server or in a DM with the bot) used
-    # to get a DM back. Now unauthorized users get nothing at all:
-    # no DM, no channel reply, no denial embed. Their trigger
-    # message is deleted when the bot can, and the attempt is only
-    # written to the log channel (rate-limited). Authorized users
-    # keep the old behaviour below.
+    # Total silence for unauthorized users: no DM, no channel reply,
+    # no denial embed, no log entry — and their trigger message is
+    # NOT deleted. Other users' messages are left alone entirely.
+    # (CommandNotFound fires BEFORE the global auth check, so the bot
+    # must check authorization itself here.) Authorized users keep
+    # the old behaviour below.
     if not is_authorized(ctx.author, ctx.guild):
-        try:
-            await ctx.message.delete()
-        except Exception:
-            pass
-        if ctx.guild is not None:
-            try:
-                _state = load_state(ctx.guild.id)
-                if should_log_denial(ctx.guild.id, ctx.author.id):
-                    await send_log(ctx.guild, _state, "Command denied",
-                                   f"<@{ctx.author.id}> tried to use `,{ctx.invoked_with}` but isn't "
-                                   "the bot owner or the server owner.",
-                                   actor=ctx.author,
-                                   channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
-            except Exception:
-                pass
         return
     if isinstance(error, commands.CommandNotFound):
         await _prefix_reply(ctx, rnk_info(

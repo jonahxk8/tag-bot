@@ -1281,8 +1281,8 @@ def test_tree_interaction_check_allows_owner_and_guild_owner():
 
 
 def test_tree_interaction_check_denies_random_member_silently():
-    # Unauthorized slash users are silently ignored — no denial
-    # embed, no DM, no followup. Only a log line (guilds only).
+    # Unauthorized slash users are totally ignored — no denial
+    # embed, no DM, no followup, no log entry.
     import asyncio
     import discord
     it = _fake_interaction(555, 111)
@@ -1693,14 +1693,12 @@ def test_approval_view_only_intended_approver_can_tap():
     it_init = _fake_interaction(OWNER, 111)
     it_init.guild = guild
     assert asyncio.run(view.interaction_check(it_init)) is False
-    assert len(it_init.response.sent) == 1
-    _, kwargs = it_init.response.sent[0]
-    assert kwargs.get("ephemeral") is True
-    assert "Only the person this approval was sent to" in kwargs["embed"].description
+    assert it_init.response.sent == []  # totally ignored — no reply
     # A random member can't either.
     it_no = _fake_interaction(555, 111)
     it_no.guild = guild
     assert asyncio.run(view.interaction_check(it_no)) is False
+    assert it_no.response.sent == []
 
 
 def test_approval_embed_shows_full_details():
@@ -2311,8 +2309,9 @@ def test_prefix_reply_closed_dms_falls_back_to_auto_delete_channel_reply():
 
 
 def test_prefix_denial_posts_nothing_in_channel():
-    # Unauthorized users are silently ignored — no DM, no channel
-    # reply, no denial embed. Only the trigger message is deleted.
+    # Unauthorized users are totally ignored — no DM, no channel
+    # reply, no denial embed, no log entry, and their trigger
+    # message is NOT deleted.
     import asyncio
     import discord
     from discord.ext import commands
@@ -2323,7 +2322,7 @@ def test_prefix_denial_posts_nothing_in_channel():
     asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
     assert ctx.sent == []
     assert author.sent == []
-    assert ctx.message.deleted is True
+    assert ctx.message.deleted is False
 
 
 def test_prefix_denial_closed_dms_stays_silent():
@@ -2368,7 +2367,7 @@ def test_prefix_unknown_command_from_unauthorized_user_is_silent():
     asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("bc")))
     assert ctx.sent == []
     assert author.sent == []
-    assert ctx.message.deleted is True
+    assert ctx.message.deleted is False  # other users' messages are left alone
 
 
 def test_prefix_unknown_command_from_unauthorized_user_in_guild_is_silent(tmp_path, monkeypatch):
@@ -2383,7 +2382,7 @@ def test_prefix_unknown_command_from_unauthorized_user_in_guild_is_silent(tmp_pa
     asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("bc")))
     assert ctx.sent == []
     assert author.sent == []
-    assert ctx.message.deleted is True
+    assert ctx.message.deleted is False  # other users' messages are left alone
 
 
 def test_prefix_reply_to_unauthorized_user_is_silent():
@@ -2396,7 +2395,7 @@ def test_prefix_reply_to_unauthorized_user_is_silent():
     assert result == "silent"
     assert author.sent == []
     assert ctx.sent == []
-    assert ctx.message.deleted is True
+    assert ctx.message.deleted is False  # other users' messages are left alone
 
 
 def test_prefix_known_command_from_unauthorized_user_is_silent():
@@ -2431,6 +2430,114 @@ def test_slash_error_for_authorized_user_still_replies():
     _, kwargs = it.response.sent[0]
     assert kwargs.get("ephemeral") is True
     assert "Not allowed" in kwargs["embed"].title
+
+
+# --------------------------------- total silence for unauthorized users ----
+# Dec 7 follow-up: the bot logged "Command denied — @Kuku tried to use
+# ,warn ..." in #icon-log and deleted other users' trigger messages.
+# Unauthorized attempts must now produce ZERO visible effect: no DM,
+# no channel reply, no log entry naming them, and their message is
+# NOT deleted. Only Elijah's / the server owner's trigger is deleted.
+
+def _record_send_log(monkeypatch):
+    calls = []
+
+    async def _fake_send_log(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "sent"
+
+    monkeypatch.setattr(bot, "send_log", _fake_send_log)
+    return calls
+
+
+def test_unauthorized_prefix_command_logs_nothing_and_keeps_message(monkeypatch):
+    import asyncio
+    import types
+    from discord.ext import commands
+    calls = _record_send_log(monkeypatch)
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    ctx.guild = types.SimpleNamespace(id=999, owner_id=111)
+    ctx.invoked_with = "warn"
+    asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
+    assert calls == []
+    assert ctx.sent == []
+    assert author.sent == []
+    assert ctx.message.deleted is False
+
+
+def test_unauthorized_prefix_unknown_logs_nothing_and_keeps_message(monkeypatch):
+    import asyncio
+    import types
+    from discord.ext import commands
+    calls = _record_send_log(monkeypatch)
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    ctx.guild = types.SimpleNamespace(id=999, owner_id=111)
+    ctx.invoked_with = "warn"
+    asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("warn")))
+    assert calls == []
+    assert ctx.sent == []
+    assert author.sent == []
+    assert ctx.message.deleted is False
+
+
+def test_unauthorized_slash_interaction_logs_nothing(monkeypatch):
+    import asyncio
+    calls = _record_send_log(monkeypatch)
+    it = _fake_interaction(555, 111)
+    assert asyncio.run(bot._tree_interaction_check(it)) is False
+    assert it.response.sent == []
+    assert calls == []
+
+
+def test_unauthorized_slash_error_logs_nothing(monkeypatch):
+    import asyncio
+    from discord import app_commands
+    calls = _record_send_log(monkeypatch)
+    it = _fake_interaction(555, 111)
+    asyncio.run(bot.on_app_command_error(it, app_commands.CheckFailure("no")))
+    assert it.response.sent == []
+    assert calls == []
+
+
+def test_unauthorized_button_press_logs_nothing(monkeypatch):
+    import asyncio
+    import types
+    calls = _record_send_log(monkeypatch)
+    guild = types.SimpleNamespace(id=999, owner_id=111)
+    view = bot.DmSetupView(guild)
+    it_no = _fake_interaction(555, 111)
+    it_no.guild = guild
+    assert asyncio.run(view.interaction_check(it_no)) is False
+    assert it_no.response.sent == []
+    assert calls == []
+
+
+def test_unauthorized_approval_tap_logs_nothing_and_sends_nothing(monkeypatch):
+    import asyncio
+    import types
+    calls = _record_send_log(monkeypatch)
+    guild = types.SimpleNamespace(id=999, owner_id=111)
+    view = bot.ApprovalView(999, "ap1", 111)
+    it_no = _fake_interaction(555, 111)
+    it_no.guild = guild
+    assert asyncio.run(view.interaction_check(it_no)) is False
+    assert it_no.response.sent == []
+    assert calls == []
+
+
+def test_authorized_prefix_trigger_still_deleted_and_replied():
+    # Elijah's own trigger is still deleted and he still gets the DM.
+    import asyncio
+    import discord
+    author = _FakeCtxAuthor(OWNER)
+    ctx = _FakeCtx(author)
+    result = asyncio.run(bot._prefix_reply(
+        ctx, discord.Embed(title="Saved", description="Done.")))
+    assert result == "dm"
+    assert ctx.message.deleted is True
+    assert len(author.sent) == 1
 
 
 # ------------------------------------------------------- shorter wording ---
