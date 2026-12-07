@@ -189,9 +189,11 @@ def is_authorized(user, guild) -> bool:
 #    its default permissions. The server owner is always an admin, and
 #    Elijah owns the servers 🪄 runs in, so both still see them. An
 #    admin who isn't Elijah or the owner still sees a command but is
-#    denied by is_authorized() when they try it. Prefix "," commands
-#    are untouched — visibility does not apply to them the same way,
-#    and they keep their DM-only / silent-denial behaviour.
+#    silently ignored by is_authorized() when they try it — no denial
+#    reply of any kind, only a log line. Prefix "," commands are
+#    untouched by visibility (it does not apply to them the same
+#    way), and they are silently ignored for unauthorized users too:
+#    no DM, no channel reply, trigger message deleted when possible.
 
 # discord.enums.AppCommandPermissionType: role = 1, user = 2, channel = 3.
 _SLASH_PERM_TYPE_ROLE = 1
@@ -1440,18 +1442,12 @@ def _slash_authorized():
 
 async def _tree_interaction_check(interaction: discord.Interaction) -> bool:
     """Global slash gate: EVERY / command goes through here first.
-    discord.py stays silent when this returns False, so the denial
-    embed is sent here (except for autocomplete, which can't take a
-    message - it just gets no completions)."""
+    Unauthorized users are silently ignored — no denial embed, no DM,
+    no followup, in a server or in a DM. discord.py stays silent
+    when this returns False; the denial is only written to the log
+    channel below (rate-limited), never to the user."""
     if is_authorized(interaction.user, interaction.guild):
         return True
-    if getattr(interaction, "type", None) is not discord.InteractionType.autocomplete:
-        try:
-            await interaction.response.send_message(
-                embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
-                ephemeral=True)
-        except discord.DiscordException:
-            pass
     # Log the denial (rate-limited: one line per user per minute).
     try:
         guild = interaction.guild
@@ -1485,7 +1481,16 @@ async def _prefix_reply(ctx: commands.Context, embed, view=None):
     invoker by DM, and the trigger message is deleted from the channel
     when the bot can. If the invoker's DMs are closed, fall back to a
     short channel reply that deletes itself after 10 seconds (never
-    with a view attached). Returns "dm" or "channel"."""
+    with a view attached). Returns "dm" or "channel".
+    Unauthorized users are silently ignored: the trigger message is
+    still deleted when the bot can, but nothing is sent to them —
+    no DM, no channel reply. Returns "silent" for them."""
+    if not is_authorized(ctx.author, ctx.guild):
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
+        return "silent"
     try:
         await ctx.message.delete()
     except Exception:
@@ -3619,12 +3624,7 @@ class _TextModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         guild = getattr(self, "guild", None) or interaction.guild
         if not is_authorized(interaction.user, guild):
-            try:
-                await interaction.response.send_message(
-                    embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
-                    ephemeral=True)
-            except discord.DiscordException:
-                pass
+            # Silently ignore unauthorized users — no denial reply.
             return
         await self._on_submit(_DMInteractionProxy(interaction, guild), self.input.value)
 
@@ -3650,12 +3650,7 @@ class _TemplateModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         guild = getattr(self, "guild", None) or interaction.guild
         if not is_authorized(interaction.user, guild):
-            try:
-                await interaction.response.send_message(
-                    embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
-                    ephemeral=True)
-            except discord.DiscordException:
-                pass
+            # Silently ignore unauthorized users — no denial reply.
             return
         await self._on_submit(_DMInteractionProxy(interaction, guild),
                               self.role_input.value, self.msg_input.value,
@@ -3676,15 +3671,10 @@ class _AuthorizedView(discord.ui.View):
         return guild.id if guild is not None else interaction.guild_id
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        """Only the bot owner or the server owner may press these buttons/selects."""
+        """Only the bot owner or the server owner may press these buttons/selects.
+        Anyone else is silently ignored — no denial reply, only a log line."""
         if is_authorized(interaction.user, self._guild(interaction)):
             return True
-        try:
-            await interaction.response.send_message(
-                embed=rnk_error("Not allowed", NOT_AUTHORIZED_MSG, user=interaction.user),
-                ephemeral=True)
-        except discord.DiscordException:
-            pass
         try:
             guild = self._guild(interaction)
             if guild is not None and should_log_denial(guild.id, interaction.user.id):
@@ -6435,6 +6425,20 @@ async def on_guild_update(before, after):
 
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    # Unauthorized users are silently ignored — no denial embed, no DM,
+    # no followup. Only a rate-limited log line (guilds only).
+    if not is_authorized(interaction.user, interaction.guild):
+        try:
+            if interaction.guild is not None and should_log_denial(interaction.guild.id, interaction.user.id):
+                _state = load_state(interaction.guild.id)
+                await send_log(interaction.guild, _state, "Command denied",
+                               f"<@{interaction.user.id}> tried to use a command but isn't "
+                               "the bot owner or the server owner.",
+                               actor=interaction.user,
+                               channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
+        except Exception:
+            pass
+        return
     title = "Something went wrong"
     if isinstance(error, app_commands.CheckFailure):
         title = "Not allowed"
@@ -6476,10 +6480,31 @@ async def help_prefix(ctx: commands.Context):
 
 @client.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    # Prefix replies are private: unknown commands and errors go to the
-    # invoker by DM (via _prefix_reply). An unauthorized user gets
-    # nothing visible in the channel at all — the denial is DM'd if
-    # possible, otherwise the bot stays silent.
+    # Silent ignore for unauthorized users — this is the bug fix:
+    # CommandNotFound fires BEFORE the global auth check, so anyone
+    # typing `,anything` (in a server or in a DM with the bot) used
+    # to get a DM back. Now unauthorized users get nothing at all:
+    # no DM, no channel reply, no denial embed. Their trigger
+    # message is deleted when the bot can, and the attempt is only
+    # written to the log channel (rate-limited). Authorized users
+    # keep the old behaviour below.
+    if not is_authorized(ctx.author, ctx.guild):
+        try:
+            await ctx.message.delete()
+        except Exception:
+            pass
+        if ctx.guild is not None:
+            try:
+                _state = load_state(ctx.guild.id)
+                if should_log_denial(ctx.guild.id, ctx.author.id):
+                    await send_log(ctx.guild, _state, "Command denied",
+                                   f"<@{ctx.author.id}> tried to use `,{ctx.invoked_with}` but isn't "
+                                   "the bot owner or the server owner.",
+                                   actor=ctx.author,
+                                   channel_id=_dm_log_channel_id(_state) or _state.get("log_channel_id"))
+            except Exception:
+                pass
+        return
     if isinstance(error, commands.CommandNotFound):
         await _prefix_reply(ctx, rnk_info(
             "Unknown command",

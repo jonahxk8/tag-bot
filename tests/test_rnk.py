@@ -1280,15 +1280,14 @@ def test_tree_interaction_check_allows_owner_and_guild_owner():
         _fake_interaction(111, 111))) is True
 
 
-def test_tree_interaction_check_denies_random_member_with_ephemeral_error():
+def test_tree_interaction_check_denies_random_member_silently():
+    # Unauthorized slash users are silently ignored — no denial
+    # embed, no DM, no followup. Only a log line (guilds only).
     import asyncio
     import discord
     it = _fake_interaction(555, 111)
     assert asyncio.run(bot._tree_interaction_check(it)) is False
-    assert len(it.response.sent) == 1
-    _, kwargs = it.response.sent[0]
-    assert kwargs.get("ephemeral") is True
-    assert "Only the bot owner and the server owner" in kwargs["embed"].description
+    assert it.response.sent == []
 
 
 def test_tree_interaction_check_autocomplete_denies_silently():
@@ -1331,10 +1330,8 @@ def test_setup_view_buttons_block_unauthorized_users():
     it_no = _fake_interaction(555, 111)
     it_no.guild = guild
     assert asyncio.run(view.interaction_check(it_no)) is False
-    assert len(it_no.response.sent) == 1
-    _, kwargs = it_no.response.sent[0]
-    assert kwargs.get("ephemeral") is True
-    assert "Only the bot owner and the server owner" in kwargs["embed"].description
+    # Silently ignored — no denial reply of any kind.
+    assert it_no.response.sent == []
 
 
 # ============================================ simplified /dmsetup (3 steps) ===
@@ -2314,6 +2311,8 @@ def test_prefix_reply_closed_dms_falls_back_to_auto_delete_channel_reply():
 
 
 def test_prefix_denial_posts_nothing_in_channel():
+    # Unauthorized users are silently ignored — no DM, no channel
+    # reply, no denial embed. Only the trigger message is deleted.
     import asyncio
     import discord
     from discord.ext import commands
@@ -2323,9 +2322,7 @@ def test_prefix_denial_posts_nothing_in_channel():
     ctx.invoked_with = "dmsetup"
     asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
     assert ctx.sent == []
-    assert len(author.sent) == 1
-    _, kwargs = author.sent[0]
-    assert "Not allowed" in kwargs["embed"].title
+    assert author.sent == []
     assert ctx.message.deleted is True
 
 
@@ -2353,6 +2350,87 @@ def test_prefix_unknown_command_goes_by_dm():
     assert len(author.sent) == 1
     _, kwargs = author.sent[0]
     assert "Unknown command" in kwargs["embed"].title
+
+
+# --------------------------------------- silent ignore (unauthorized) ------
+# Regression tests for the Dec 7 bug: an unauthorized account typed
+# `,bc` in a DM with the bot and got a "Unknown command" DM back.
+# CommandNotFound fires before the auth gate, so the bot must check
+# authorization itself in on_command_error and stay silent.
+
+def test_prefix_unknown_command_from_unauthorized_user_is_silent():
+    import asyncio
+    from discord.ext import commands
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    ctx.guild = None  # DM with the bot, like the reported `,bc` case
+    ctx.invoked_with = "bc"
+    asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("bc")))
+    assert ctx.sent == []
+    assert author.sent == []
+    assert ctx.message.deleted is True
+
+
+def test_prefix_unknown_command_from_unauthorized_user_in_guild_is_silent(tmp_path, monkeypatch):
+    import asyncio
+    import types
+    from discord.ext import commands
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    ctx.guild = types.SimpleNamespace(id=999, owner_id=111)
+    ctx.invoked_with = "bc"
+    asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("bc")))
+    assert ctx.sent == []
+    assert author.sent == []
+    assert ctx.message.deleted is True
+
+
+def test_prefix_reply_to_unauthorized_user_is_silent():
+    import asyncio
+    import discord
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    result = asyncio.run(bot._prefix_reply(
+        ctx, discord.Embed(title="Saved", description="Done.")))
+    assert result == "silent"
+    assert author.sent == []
+    assert ctx.sent == []
+    assert ctx.message.deleted is True
+
+
+def test_prefix_known_command_from_unauthorized_user_is_silent():
+    import asyncio
+    from discord.ext import commands
+    author = _FakeCtxAuthor(555)
+    ctx = _FakeCtx(author)
+    ctx.guild = None
+    ctx.invoked_with = "help"
+    asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
+    assert ctx.sent == []
+    assert author.sent == []
+
+
+def test_slash_error_for_unauthorized_user_sends_nothing():
+    import asyncio
+    import discord
+    from discord import app_commands
+    it = _fake_interaction(555, 111)
+    asyncio.run(bot.on_app_command_error(it, app_commands.CheckFailure("no")))
+    assert it.response.sent == []
+
+
+def test_slash_error_for_authorized_user_still_replies():
+    import asyncio
+    import discord
+    from discord import app_commands
+    it = _fake_interaction(OWNER, 111)
+    it.response.is_done = lambda: False
+    asyncio.run(bot.on_app_command_error(it, app_commands.CheckFailure("no")))
+    assert len(it.response.sent) == 1
+    _, kwargs = it.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "Not allowed" in kwargs["embed"].title
 
 
 # ------------------------------------------------------- shorter wording ---
@@ -2820,10 +2898,8 @@ def test_autoping_panel_view_buttons_and_auth():
     it_no = _fake_interaction(555, 111)
     it_no.guild = types.SimpleNamespace(id=999, owner_id=111)
     assert asyncio.run(view.interaction_check(it_no)) is False
-    assert len(it_no.response.sent) == 1
-    _, kwargs = it_no.response.sent[0]
-    assert kwargs.get("ephemeral") is True
-    assert "Only the bot owner and the server owner" in kwargs["embed"].description
+    # Silently ignored — no denial reply of any kind.
+    assert it_no.response.sent == []
 
 
 class _FakePanelResponse:
