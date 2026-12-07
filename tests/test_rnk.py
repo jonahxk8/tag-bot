@@ -3435,3 +3435,126 @@ def test_eligible_member_still_gets_role_template_only(tmp_path, monkeypatch):
     after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(20, "female")])
     asyncio.run(bot.on_member_update(before, after))
     assert queued == [(111, 5, 20, "Day Ones")]  # role template, not the fallback
+
+
+# ------------------------------------------- slash-command visibility ------
+# Slash commands are hidden from everyone except Elijah (OWNER_ID) and
+# the server owner: guild application-command permissions (@everyone
+# denied, those two allowed) applied on startup / guild join / owner
+# change, plus default_member_permissions = Administrator so regular
+# members don't see them in autocomplete. is_authorized() stays the
+# runtime fallback.
+
+
+def test_slash_permissions_payload_denies_everyone_allows_owner_and_elijah():
+    payload = bot.slash_command_permissions_payload(_fake_guild(111))
+    perms = payload["permissions"]
+    # @everyone is the role whose id == the guild id (999 in _fake_guild).
+    assert {"id": 999, "type": 1, "permission": False} in perms
+    assert {"id": OWNER, "type": 2, "permission": True} in perms
+    assert {"id": 111, "type": 2, "permission": True} in perms
+    assert len(perms) == 3
+
+
+def test_slash_permissions_payload_dedups_owner_when_elijah_is_owner():
+    payload = bot.slash_command_permissions_payload(_fake_guild(OWNER))
+    perms = payload["permissions"]
+    assert perms.count({"id": OWNER, "type": 2, "permission": True}) == 1
+    assert len(perms) == 2
+
+
+def test_slash_permissions_payload_without_owner_only_elijah():
+    import types
+    guild = types.SimpleNamespace(id=999, owner_id=None)
+    perms = bot.slash_command_permissions_payload(guild)["permissions"]
+    assert perms == [{"id": 999, "type": 1, "permission": False},
+                     {"id": OWNER, "type": 2, "permission": True}]
+
+
+def test_hide_slash_commands_from_non_admins_sets_all_leaves():
+    import discord
+    from discord import app_commands
+    count = bot.hide_slash_commands_from_non_admins()
+    leaves = [c for c in bot.tree.walk_commands() if isinstance(c, app_commands.Command)]
+    assert count == len(leaves) > 0
+    for cmd in leaves:
+        assert cmd.default_member_permissions == discord.Permissions(administrator=True)
+
+
+def test_guild_owner_changed_only_on_owner_change():
+    assert bot.guild_owner_changed(_fake_guild(111), _fake_guild(222)) is True
+    assert bot.guild_owner_changed(_fake_guild(111), _fake_guild(111)) is False
+
+
+class _FakePermHTTP:
+    def __init__(self, fail_ids=()):
+        self.calls = []
+        self.fail_ids = set(fail_ids)
+
+    async def edit_application_command_permissions(self, app_id, guild_id, command_id, payload):
+        self.calls.append((app_id, guild_id, command_id, payload))
+        if command_id in self.fail_ids:
+            import discord
+
+            class FakeResponse:
+                status = 403
+                reason = "Forbidden"
+
+            raise discord.Forbidden(FakeResponse(), "Forbidden")
+
+
+def _fake_perm_commands():
+    import types
+    return [types.SimpleNamespace(id=11, name="icon"),
+            types.SimpleNamespace(id=22, name="dmsetup")]
+
+
+def test_apply_slash_command_permissions_calls_api_per_command():
+    import asyncio
+    http = _FakePermHTTP()
+
+    async def fetch_commands():
+        return _fake_perm_commands()
+
+    applied, failed = asyncio.run(bot.apply_slash_command_permissions(
+        _fake_guild(111), http=http, fetch_commands=fetch_commands))
+    assert (applied, failed) == (2, 0)
+    assert len(http.calls) == 2
+    for app_id, guild_id, command_id, payload in http.calls:
+        assert guild_id == 999
+        assert command_id in (11, 22)
+        assert payload == bot.slash_command_permissions_payload(_fake_guild(111))
+
+
+def test_apply_slash_command_permissions_forbidden_counts_failed_not_raise():
+    import asyncio
+    http = _FakePermHTTP(fail_ids={22})
+
+    async def fetch_commands():
+        return _fake_perm_commands()
+
+    applied, failed = asyncio.run(bot.apply_slash_command_permissions(
+        _fake_guild(111), http=http, fetch_commands=fetch_commands))
+    assert (applied, failed) == (1, 1)
+    assert len(http.calls) == 2  # the refused command does not stop the others
+
+
+def test_apply_slash_command_permissions_fetch_failure_returns_zero():
+    import asyncio
+
+    async def fetch_commands():
+        raise RuntimeError("no network")
+
+    assert asyncio.run(bot.apply_slash_command_permissions(
+        _fake_guild(111), fetch_commands=fetch_commands)) == (0, 0)
+
+
+def test_visibility_payload_and_runtime_check_agree_on_who_is_denied():
+    # @everyone is denied in the payload, and the runtime check denies
+    # a random member too — hiding is cosmetic, is_authorized() is the
+    # enforcement that actually blocks use.
+    perms = bot.slash_command_permissions_payload(_fake_guild(111))["permissions"]
+    assert not any(p["id"] == 555 for p in perms)
+    assert bot.is_authorized(_fake_user(555), _fake_guild(111)) is False
+    assert bot.is_authorized(_fake_user(OWNER), _fake_guild(111)) is True
+    assert bot.is_authorized(_fake_user(111), _fake_guild(111)) is True

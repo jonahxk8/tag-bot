@@ -163,6 +163,119 @@ def is_authorized(user, guild) -> bool:
     return owner_id is not None and int(getattr(user, "id", 0)) == int(owner_id)
 
 
+# ------------------------------------------- slash-command visibility ------
+# Slash commands are visible to everyone in a server by default, even
+# though is_authorized() above already denies everyone except Elijah
+# (OWNER_ID) and the server owner. Two layers hide them:
+#
+# 1. Guild application-command permissions (Permissions v2): per guild,
+#    @everyone is denied and only Elijah + the guild owner are allowed.
+#    Applied on startup (after tree.sync), on guild join, and when the
+#    guild owner changes. This is the Discord-supported way to hide a
+#    command from specific people — but note the honest caveat: since
+#    Permissions v2, that endpoint only accepts an OAuth2 *user* token
+#    from someone with Manage Guild + Manage Roles; a bot token gets a
+#    403. So apply_slash_command_permissions() tries it, logs a clear
+#    warning when Discord rejects it, and never crashes or retries —
+#    the runtime is_authorized() check stays the real enforcement.
+#    The step that actually sticks is manual, once per server:
+#    Server Settings > Integrations > 🪄 > turn each command off for
+#    @everyone and on for Elijah + the server owner.
+#
+# 2. default_member_permissions = Administrator on every slash command
+#    (set just before tree.sync). This one the bot token CAN do, and it
+#    is what hides the commands from regular members in the client:
+#    Discord only shows a command in autocomplete to members who meet
+#    its default permissions. The server owner is always an admin, and
+#    Elijah owns the servers 🪄 runs in, so both still see them. An
+#    admin who isn't Elijah or the owner still sees a command but is
+#    denied by is_authorized() when they try it. Prefix "," commands
+#    are untouched — visibility does not apply to them the same way,
+#    and they keep their DM-only / silent-denial behaviour.
+
+# discord.enums.AppCommandPermissionType: role = 1, user = 2, channel = 3.
+_SLASH_PERM_TYPE_ROLE = 1
+_SLASH_PERM_TYPE_USER = 2
+
+
+def slash_command_permissions_payload(guild) -> dict:
+    """Guild application-command permissions for one guild: @everyone
+    (role id == guild id) denied, Elijah + the guild owner allowed.
+    The owner is de-duplicated when Elijah IS the owner, and left out
+    when the guild has no owner_id. Pure function — no Discord calls."""
+    user_ids = []
+    for uid in (OWNER_ID, getattr(guild, "owner_id", None)):
+        if uid is not None and int(uid) not in user_ids:
+            user_ids.append(int(uid))
+    permissions = [{"id": int(guild.id), "type": _SLASH_PERM_TYPE_ROLE,
+                    "permission": False}]
+    for uid in user_ids:
+        permissions.append({"id": uid, "type": _SLASH_PERM_TYPE_USER,
+                            "permission": True})
+    return {"permissions": permissions}
+
+
+def hide_slash_commands_from_non_admins() -> int:
+    """Set default_member_permissions = Administrator on every slash
+    command on the tree, so regular members don't see them in
+    autocomplete. Returns how many commands were set. Call once,
+    before tree.sync(). Purely local — no Discord calls."""
+    count = 0
+    for cmd in tree.walk_commands():
+        if isinstance(cmd, app_commands.Command):
+            cmd.default_member_permissions = discord.Permissions(administrator=True)
+            count += 1
+    return count
+
+
+def guild_owner_changed(before, after) -> bool:
+    """True when a guild update changed the owner — the only guild
+    update that needs the slash-command permissions re-applied."""
+    return getattr(before, "owner_id", None) != getattr(after, "owner_id", None)
+
+
+_slash_perms_applied_owner: dict = {}  # guild_id -> owner_id last applied for
+
+
+async def apply_slash_command_permissions(guild, *, http=None, fetch_commands=None):
+    """Apply the guild application-command permissions payload to every
+    synced slash command in one guild. Returns (applied, failed).
+    Never raises: a command Discord rejects (e.g. the Permissions v2
+    endpoint refusing a bot token with 403) counts as failed and is
+    logged once per guild. http/fetch_commands are injectable for
+    tests; by default they use the live client/tree."""
+    payload = slash_command_permissions_payload(guild)
+    if http is None:
+        http = client.http
+    if fetch_commands is None:
+        fetch_commands = tree.fetch_commands
+    try:
+        commands = await fetch_commands()
+    except Exception as e:
+        log.warning("Guild %s: could not list slash commands to hide them (%s)",
+                    guild.id, e)
+        return (0, 0)
+    app_id = getattr(client, "application_id", None)
+    if app_id is None and getattr(client, "user", None) is not None:
+        app_id = client.user.id
+    applied = failed = 0
+    for cmd in commands:
+        try:
+            await http.edit_application_command_permissions(
+                app_id, guild.id, cmd.id, payload)
+            applied += 1
+        except Exception as e:
+            failed += 1
+            log.warning(
+                "Guild %s: Discord refused to hide /%s (bot tokens can't edit "
+                "command permissions since Permissions v2 — set it once in "
+                "Server Settings > Integrations > 🪄): %s",
+                guild.id, getattr(cmd, "name", "?"), e)
+    if applied:
+        _slash_perms_applied_owner[int(guild.id)] = getattr(guild, "owner_id", None)
+    return (applied, failed)
+
+
 # ------------------------------------------------------- log webhooks ------
 # Like Bleed: 🪄 creates its OWN webhook in the log channel, so the
 # admin never pastes a webhook URL anywhere. One webhook per log
@@ -6252,10 +6365,20 @@ async def _wait_until_ready():
 async def on_ready():
     log.info("Logged in as %s (%s)", client.user, client.user.id)
     try:
+        hidden = hide_slash_commands_from_non_admins()
+        log.info("Hid %d slash command(s) from non-admins (default_member_permissions)", hidden)
         synced = await tree.sync()
         log.info("Synced %d slash command(s)", len(synced))
     except discord.DiscordException as e:
         log.warning("Slash command sync failed: %s", e)
+    for guild in list(client.guilds):
+        try:
+            applied, failed = await apply_slash_command_permissions(guild)
+            if failed:
+                log.warning("Guild %s: hid %d slash command(s), %d refused by Discord",
+                            guild.id, applied, failed)
+        except Exception as e:
+            log.warning("Guild %s: hiding slash commands failed (%s)", guild.id, e)
     if not rotation_loop.is_running():
         rotation_loop.start()
     global _dm_worker_started
@@ -6284,6 +6407,30 @@ async def on_ready():
                            channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         except Exception as e:
             log.warning("Guild %s: startup DM resume failed (%s)", guild.id, e)
+
+
+@client.event
+async def on_guild_join(guild):
+    # New server: the global commands are already synced, just hide
+    # them here — only Elijah + this server's owner may see them.
+    try:
+        await apply_slash_command_permissions(guild)
+    except Exception as e:
+        log.warning("Guild %s: hiding slash commands on join failed (%s)", guild.id, e)
+
+
+@client.event
+async def on_guild_update(before, after):
+    # Only an owner change needs the permissions re-applied (the
+    # allow-list names a specific owner user ID). Other guild updates
+    # are ignored so this never spams the API.
+    if not guild_owner_changed(before, after):
+        return
+    try:
+        await apply_slash_command_permissions(after)
+    except Exception as e:
+        log.warning("Guild %s: hiding slash commands after owner change failed (%s)",
+                    after.id, e)
 
 
 @tree.error
