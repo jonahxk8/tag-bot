@@ -2912,15 +2912,45 @@ async def _resume_pending_for_guild(guild):
     save_state(guild.id, state)
 
 
+AUTOPING_DELETE_AFTER_SECONDS = 10
+
+
+async def _delete_autoping_message(message, delay=AUTOPING_DELETE_AFTER_SECONDS):
+    """Delete one autoping message after `delay` seconds. Never
+    raises — if the message is already gone, or 🪄 can't delete it,
+    it just stays (or is already gone) and nothing is logged."""
+    try:
+        await asyncio.sleep(delay)
+    except asyncio.CancelledError:
+        return
+    try:
+        await message.delete()
+    except Exception:
+        pass
+
+
+def _schedule_autoping_delete(message):
+    """Schedule _delete_autoping_message for a sent ping, or return
+    None if there is no running loop (e.g. called outside one)."""
+    if message is None:
+        return None
+    try:
+        return asyncio.create_task(_delete_autoping_message(message))
+    except RuntimeError:
+        return None
+
+
 async def _send_autoping(guild, state, member, *, force: bool = False) -> str:
     """Ping a new member in the autoping channel. Returns 'sent',
     'disabled', 'no_channel', 'bot' or 'failed'. Bots are skipped.
-    The mention goes in the message content so it actually pings,
-    and the same text rides in an invisible embed with the member's
-    avatar as thumbnail. A deleted/unreachable channel is logged
-    via the log channel and never crashes. force=True is for
-    /autoping simulate (and the panel Test button): it posts the
-    ping even when autoping is off, as a preview only."""
+    The ping is a plain text message only — no embed, no thumbnail,
+    no footer — and it auto-deletes after
+    AUTOPING_DELETE_AFTER_SECONDS seconds. The member's mention is
+    in the content so it actually pings (if the custom message has
+    no {user} in it, the mention is prepended). A deleted/unreachable
+    channel is logged via the log channel and never crashes.
+    force=True is for /autoping simulate (and the panel Test button):
+    it posts the ping even when autoping is off, as a preview only."""
     if getattr(member, "bot", False):
         return "bot"
     cfg = autoping_state(state)
@@ -2938,15 +2968,11 @@ async def _send_autoping(guild, state, member, *, force: bool = False) -> str:
         return "failed"
     text = autoping_message(cfg, member.mention, member.name, guild.name,
                             getattr(guild, "member_count", 0) or 0)
-    avatar_url = None
+    # Plain text only — no embed. Keep the ping even if the custom
+    # message left out {user}: prepend the mention in that case.
+    content = text if member.mention in text else f"{member.mention} {text}"
     try:
-        avatar_url = member.display_avatar.url
-    except Exception:
-        avatar_url = None
-    embed = rnk_embed(f"Welcome to {guild.name}", text, INVISIBLE,
-                      thumbnail=avatar_url, footer=f"🪄 • {guild.name}")
-    try:
-        await channel.send(content=member.mention, embed=embed)
+        sent = await channel.send(content=content)
     except discord.DiscordException:
         await send_log(guild, state, "Autoping failed",
                        f"Couldn't post in <#{channel_id}> — check I can send messages there.",
@@ -2957,6 +2983,8 @@ async def _send_autoping(guild, state, member, *, force: bool = False) -> str:
                        f"Couldn't post in <#{channel_id}> — check I can send messages there.",
                        actor=member, channel_id=log_channel_id)
         return "failed"
+    # Small and quick: the plain ping deletes itself after 10 seconds.
+    _schedule_autoping_delete(sent)
     return "sent"
 
 

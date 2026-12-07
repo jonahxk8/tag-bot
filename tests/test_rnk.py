@@ -2449,8 +2449,14 @@ def _fake_autoping_channel(fail=False):
                 status = 403
                 reason = "Forbidden"
             raise discord.Forbidden(FakeResponse(), "Forbidden")
-        sent.append((content, embed))
-        return types.SimpleNamespace(id=1)
+        deleted = []
+
+        async def delete():
+            deleted.append(True)
+
+        message = types.SimpleNamespace(id=1, delete=delete, deleted=deleted)
+        sent.append((content, embed, message))
+        return message
 
     return types.SimpleNamespace(id=10, mention="#welcome", send=send, sent=sent)
 
@@ -2483,10 +2489,10 @@ def test_send_autoping_pings_joining_member():
     state = _state_with_autoping()
     assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
     assert len(channel.sent) == 1
-    content, embed = channel.sent[0]
-    assert content == "<@5>"  # the mention is in the content, so it actually pings
-    assert embed.description == "<@5> welcome to Fugazi!"
-    assert embed.thumbnail.url == "https://x/avatar.png"
+    content, embed, _message = channel.sent[0]
+    # Plain text only — the whole message is the content, no embed.
+    assert content == "<@5> welcome to Fugazi!"
+    assert embed is None
 
 
 def test_send_autoping_custom_message():
@@ -2496,7 +2502,107 @@ def test_send_autoping_custom_message():
     member = _fake_autoping_member(guild)
     state = _state_with_autoping(message="yo {name}, welcome to {server} — member #{members}!")
     assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
-    assert channel.sent[0][1].description == "yo NK, welcome to Fugazi — member #142!"
+    # No {user} in this template, so the mention is prepended to keep the ping.
+    assert channel.sent[0][0] == "<@5> yo NK, welcome to Fugazi — member #142!"
+    assert channel.sent[0][1] is None
+
+
+def test_send_autoping_custom_message_with_user_mention():
+    import asyncio
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping(message="yo {user}, welcome to {server}!")
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
+    assert channel.sent[0][0] == "yo <@5>, welcome to Fugazi!"
+    assert channel.sent[0][1] is None
+
+
+def test_delete_autoping_message_waits_10s_then_deletes(monkeypatch):
+    import asyncio
+    import types
+    delays = []
+    deleted = []
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    async def delete():
+        deleted.append(True)
+
+    monkeypatch.setattr(bot.asyncio, "sleep", fake_sleep)
+    message = types.SimpleNamespace(delete=delete)
+    assert bot.AUTOPING_DELETE_AFTER_SECONDS == 10
+    asyncio.run(bot._delete_autoping_message(message))
+    assert delays == [10]  # waits the full 10 seconds, then deletes
+    assert deleted == [True]
+
+
+def test_delete_autoping_message_ignores_delete_failure(monkeypatch):
+    import asyncio
+    import types
+
+    async def fake_sleep(delay):
+        return None
+
+    async def delete():
+        raise Exception("already gone")
+
+    monkeypatch.setattr(bot.asyncio, "sleep", fake_sleep)
+    message = types.SimpleNamespace(delete=delete)
+    # No raise, nothing logged — a failed delete is not an error.
+    asyncio.run(bot._delete_autoping_message(message))
+
+
+def test_send_autoping_schedules_delete_after_10s(monkeypatch):
+    import asyncio
+    import types
+    captured = []
+
+    def fake_create_task(coro):
+        captured.append(coro)
+        return types.SimpleNamespace(cancel=lambda: None)
+
+    async def fake_sleep(delay):
+        return None
+
+    monkeypatch.setattr(bot.asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(bot.asyncio, "sleep", fake_sleep)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
+    assert len(captured) == 1  # one delete task scheduled for the ping
+    # Run the scheduled delete (with sleep mocked instant): it deletes
+    # exactly the message that was just sent, and nothing else.
+    asyncio.run(captured[0])
+    assert channel.sent[0][2].deleted == [True]
+
+
+def test_simulate_schedules_delete_after_10s(monkeypatch):
+    import asyncio
+    import types
+    captured = []
+
+    def fake_create_task(coro):
+        captured.append(coro)
+        return types.SimpleNamespace(cancel=lambda: None)
+
+    async def fake_sleep(delay):
+        return None
+
+    monkeypatch.setattr(bot.asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(bot.asyncio, "sleep", fake_sleep)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping()
+    result, _ = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert result == "sent"
+    assert len(captured) == 1
+    asyncio.run(captured[0])
+    assert channel.sent[0][2].deleted == [True]
 
 
 def test_send_autoping_off_by_default_sends_nothing():
@@ -2549,7 +2655,8 @@ def test_autoping_fires_on_member_join(tmp_path, monkeypatch):
     bot.save_state(111, _state_with_autoping())
     asyncio.run(bot.on_member_join(member))
     assert len(channel.sent) == 1
-    assert channel.sent[0][1].description == "<@5> welcome to Fugazi!"
+    assert channel.sent[0][0] == "<@5> welcome to Fugazi!"
+    assert channel.sent[0][1] is None  # plain text, no embed
 
 
 def test_autoping_commands_registered():
@@ -2676,7 +2783,8 @@ def test_autoping_panel_test_button_sends_ping(tmp_path, monkeypatch):
     it = _fake_panel_interaction(guild, _fake_panel_user(OWNER))
     asyncio.run(_panel_button(view, "Test").callback(it))
     assert len(channel.sent) == 1
-    assert channel.sent[0][0] == f"<@{OWNER}>"  # the clicker gets pinged
+    assert channel.sent[0][0] == f"<@{OWNER}> welcome to Fugazi!"  # the clicker gets pinged
+    assert channel.sent[0][1] is None  # plain text, no embed
     assert len(it.response.sent) == 1
     _, kwargs = it.response.sent[0]
     assert kwargs.get("ephemeral") is True
@@ -2692,7 +2800,8 @@ def test_simulate_sends_ping_without_touching_dm_state():
     result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
     assert (result, was_disabled) == ("sent", False)
     assert len(channel.sent) == 1
-    assert channel.sent[0][1].description == "<@5> welcome to Fugazi!"
+    assert channel.sent[0][0] == "<@5> welcome to Fugazi!"
+    assert channel.sent[0][1] is None  # plain text, no embed
     # Pure test ping: no welcome-DM queueing, no sent-once records.
     assert bot.dm_state(state)["sent"] == {}
     assert bot.dm_state(state)["pending"] == {}
@@ -2711,8 +2820,8 @@ def test_simulate_named_user():
     state = _state_with_autoping()
     result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
     assert (result, was_disabled) == ("sent", False)
-    assert channel.sent[0][0] == "<@7>"
-    assert channel.sent[0][1].description == "<@7> welcome to Fugazi!"
+    assert channel.sent[0][0] == "<@7> welcome to Fugazi!"
+    assert channel.sent[0][1] is None  # plain text, no embed
 
 
 def test_simulate_works_when_disabled_preview_only():
