@@ -2417,7 +2417,7 @@ def test_authorized_view_uses_stored_guild_for_dm_interactions():
 
 def test_autoping_off_by_default():
     state = bot.default_state()
-    assert bot.autoping_state(state) == {"enabled": False, "channel_id": None, "message": None}
+    assert bot.autoping_state(state) == {"enabled": False, "channel_ids": [], "message": None}
     assert bot.autoping_message(bot.autoping_state(state), "<@5>", "NK", "Fugazi", 142) == "<@5> welcome to Fugazi!"
 
 
@@ -2426,22 +2426,42 @@ def test_autoping_state_migrates_old_state():
     state = bot.default_state()
     del state["autoping"]
     cfg = bot.autoping_state(state)
-    assert cfg == {"enabled": False, "channel_id": None, "message": None}
+    assert cfg == {"enabled": False, "channel_ids": [], "message": None}
     lines = bot._autoping_status_lines(None, state)
-    assert "Autoping: off" in lines and "Channel: not set" in lines
+    assert "Autoping: off" in lines and "Channels: not set" in lines
+
+
+def test_autoping_migrates_old_single_channel_id():
+    # Old saves stored one channel as channel_id — it loads as a 1-item list.
+    state = bot.default_state()
+    state["autoping"] = {"enabled": True, "channel_id": 10, "message": None}
+    cfg = bot.autoping_state(state)
+    assert cfg["channel_ids"] == [10]
+    assert cfg["channel_id"] == 10  # kept in sync for legacy readers
+    lines = bot._autoping_status_lines(_fake_autoping_guild(_fake_autoping_channel()), state)
+    assert "Channels: #welcome" in lines
+
+
+def test_autoping_migrates_channel_ids_int_and_dedups():
+    state = bot.default_state()
+    state["autoping"] = {"enabled": True, "channel_ids": 10, "message": None}
+    assert bot.autoping_state(state)["channel_ids"] == [10]
+    state["autoping"] = {"enabled": True, "channel_ids": [10, 10, 20, 30, 40], "message": None}
+    assert bot.autoping_state(state)["channel_ids"] == [10, 20]  # deduped, capped at 2
 
 
 def test_autoping_custom_message_placeholders():
-    cfg = {"enabled": True, "channel_id": 10,
+    cfg = {"enabled": True, "channel_ids": [10],
            "message": "yo {name}, welcome to {server} — member #{members}!"}
     assert bot.autoping_message(cfg, "<@5>", "NK", "Fugazi", 142) == "yo NK, welcome to Fugazi — member #142!"
 
 
-def _fake_autoping_channel(fail=False):
+def _fake_autoping_channel(channel_id=10, fail=False):
     import types
     import discord
 
     sent = []
+    mention = "#welcome" if channel_id == 10 else "#gws" if channel_id == 20 else f"#ch{channel_id}"
 
     async def send(content=None, embed=None, **kwargs):
         if fail:
@@ -2458,13 +2478,16 @@ def _fake_autoping_channel(fail=False):
         sent.append((content, embed, message))
         return message
 
-    return types.SimpleNamespace(id=10, mention="#welcome", send=send, sent=sent)
+    return types.SimpleNamespace(id=channel_id, mention=mention, send=send, sent=sent)
 
 
-def _fake_autoping_guild(channel):
+def _fake_autoping_guild(channel, extra=None):
     import types
+    channels = {channel.id: channel}
+    for other in (extra or []):
+        channels[other.id] = other
     return types.SimpleNamespace(id=111, name="Fugazi", member_count=142,
-                                 get_channel=lambda cid: channel if cid == 10 else None,
+                                 get_channel=lambda cid: channels.get(cid),
                                  icon=None)
 
 
@@ -2477,7 +2500,7 @@ def _fake_autoping_member(guild, is_bot=False):
 
 def _state_with_autoping(**kw):
     state = bot.default_state()
-    bot.autoping_state(state).update({"enabled": True, "channel_id": 10, **kw})
+    bot.autoping_state(state).update({"enabled": True, "channel_ids": [10], **kw})
     return state
 
 
@@ -2662,9 +2685,99 @@ def test_autoping_fires_on_member_join(tmp_path, monkeypatch):
 def test_autoping_commands_registered():
     group = next((c for c in bot.tree.get_commands() if c.name == "autoping"), None)
     assert group is not None
-    assert {c.name for c in group.commands} == {"set", "enable", "disable", "status", "panel", "simulate"}
+    assert {c.name for c in group.commands} == {"set", "enable", "disable", "status", "channels", "panel", "simulate"}
     prefix = bot.client.all_commands["autoping"]
-    assert {c.name for c in prefix.commands} == {"set", "enable", "disable", "status", "panel", "simulate"}
+    assert {c.name for c in prefix.commands} == {"set", "enable", "disable", "status", "channels", "panel", "simulate"}
+
+
+def test_autoping_add_channel_max_two():
+    state = bot.default_state()
+    cfg = bot.autoping_state(state)
+    assert bot.autoping_add_channel(cfg, 10) == "added"
+    assert bot.autoping_add_channel(cfg, 10) == "already"
+    assert bot.autoping_add_channel(cfg, 20) == "added"
+    assert cfg["channel_ids"] == [10, 20]
+    assert bot.autoping_add_channel(cfg, 30) == "full"
+    assert cfg["channel_ids"] == [10, 20]
+
+
+def test_autoping_remove_channel_last_turns_off():
+    state = _state_with_autoping(channel_ids=[10, 20])
+    cfg = bot.autoping_state(state)
+    assert bot.autoping_remove_channel(cfg, 99) is False
+    assert bot.autoping_remove_channel(cfg, 10) is True
+    assert cfg["channel_ids"] == [20] and cfg["enabled"] is True
+    assert bot.autoping_remove_channel(cfg, 20) is True
+    assert cfg["channel_ids"] == [] and cfg["enabled"] is False
+
+
+def test_autoping_channels_action_list_add_remove():
+    state = bot.default_state()
+    cfg = bot.autoping_state(state)
+    is_error, _t, desc = bot.autoping_channels_action(cfg, "list")
+    assert (is_error, desc) == (False, "No channels set — `/autoping set #channel` to add one.")
+    is_error, title, desc = bot.autoping_channels_action(cfg, "add", 10)
+    assert (is_error, title) == (False, "Channel added")
+    assert "<#10>" in desc and cfg["enabled"] is True
+    is_error, title, _ = bot.autoping_channels_action(cfg, "add", 10)
+    assert (is_error, title) == (False, "Already set")
+    bot.autoping_channels_action(cfg, "add", 20)
+    is_error, title, _ = bot.autoping_channels_action(cfg, "add", 30)
+    assert (is_error, title) == (True, "Already 2 channels")
+    is_error, title, desc = bot.autoping_channels_action(cfg, "list")
+    assert (is_error, desc) == (False, "Channels: <#10>, <#20> — autoping is on.")
+    is_error, title, desc = bot.autoping_channels_action(cfg, "remove", 10)
+    assert (is_error, title, desc) == (False, "Channel removed", "Still pinging in <#20>.")
+    is_error, title, desc = bot.autoping_channels_action(cfg, "remove", 20)
+    assert (is_error, title, desc) == (False, "Channel removed", "No channels left — autoping is off now.")
+    is_error, title, _ = bot.autoping_channels_action(cfg, "remove", 20)
+    assert (is_error, title) == (True, "Not set")
+    is_error, title, _ = bot.autoping_channels_action(cfg, "bogus")
+    assert (is_error, title) == (True, "Unknown action")
+
+
+def test_send_autoping_pings_both_channels():
+    import asyncio
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping(channel_ids=[10, 20])
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
+    assert len(ch1.sent) == 1 and len(ch2.sent) == 1
+    assert ch1.sent[0][0] == "<@5> welcome to Fugazi!"
+    assert ch2.sent[0][0] == "<@5> welcome to Fugazi!"
+    assert ch1.sent[0][1] is None and ch2.sent[0][1] is None  # plain text, no embed
+
+
+def test_send_autoping_one_bad_channel_still_pings_other():
+    import asyncio
+    ch1 = _fake_autoping_channel(10, fail=True)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping(channel_ids=[10, 20])
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "sent"
+    assert len(ch2.sent) == 1
+    # Both bad -> failed, not a crash.
+    state = _state_with_autoping(channel_ids=[10])
+    guild = _fake_autoping_guild(_fake_autoping_channel(10, fail=True))
+    assert asyncio.run(bot._send_autoping(guild, state, member)) == "failed"
+
+
+def test_simulate_pings_both_channels():
+    import asyncio
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    member = _fake_autoping_member(guild)
+    state = _state_with_autoping(channel_ids=[10, 20])
+    result, was_disabled = asyncio.run(bot.simulate_autoping(guild, state, member))
+    assert (result, was_disabled) == ("sent", False)
+    assert len(ch1.sent) == 1 and len(ch2.sent) == 1
+    is_error, title, desc = bot.simulate_reply_text(state, "sent", False)
+    assert (is_error, title) == (False, "Test sent")
+    assert "<#10>" in desc and "<#20>" in desc
 
 
 # ------------------------------------------------- autoping panel/simulate --
@@ -2676,8 +2789,17 @@ def test_autoping_panel_embed_shows_status():
     embed = bot.build_autoping_panel_embed(guild, state)
     assert embed.title == "Autoping"
     assert "Autoping: on" in embed.description
-    assert "Channel: #welcome" in embed.description
+    assert "Channels: #welcome" in embed.description
     assert "Message: yo {user}!" in embed.description
+
+
+def test_autoping_panel_embed_shows_both_channels():
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    state = _state_with_autoping(channel_ids=[10, 20], message="yo {user}!")
+    embed = bot.build_autoping_panel_embed(guild, state)
+    assert "Channels: #welcome, #gws" in embed.description
 
 
 def test_autoping_panel_view_buttons_and_auth():
@@ -2768,9 +2890,46 @@ def test_autoping_panel_channel_select_sets_channel(tmp_path, monkeypatch):
     it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["10"])
     asyncio.run(sel.callback(it))
     cfg = bot.autoping_state(bot.load_state(111))
-    assert cfg["channel_id"] == 10 and cfg["enabled"] is True
+    assert cfg["channel_ids"] == [10] and cfg["enabled"] is True
     assert len(it.response.edited) == 1
     assert "Autoping: on" in it.response.edited[0][1]["embed"].description
+
+
+def test_autoping_panel_channel_select_adds_second_channel(tmp_path, monkeypatch):
+    import asyncio
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    bot.save_state(111, _state_with_autoping())  # already channel 10
+    view = bot.AutopingPanelView(guild)
+    sel = next(c for c in view.children if isinstance(c, discord.ui.ChannelSelect))
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["20"])
+    asyncio.run(sel.callback(it))
+    cfg = bot.autoping_state(bot.load_state(111))
+    assert cfg["channel_ids"] == [10, 20]  # added, did not replace 10
+    assert "Channels: #welcome, #gws" in it.response.edited[0][1]["embed"].description
+
+
+def test_autoping_panel_channel_select_rejects_third(tmp_path, monkeypatch):
+    import asyncio
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    ch3 = _fake_autoping_channel(30)
+    guild = _fake_autoping_guild(ch1, extra=[ch2, ch3])
+    bot.save_state(111, _state_with_autoping(channel_ids=[10, 20]))
+    view = bot.AutopingPanelView(guild)
+    sel = next(c for c in view.children if isinstance(c, discord.ui.ChannelSelect))
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["30"])
+    asyncio.run(sel.callback(it))
+    cfg = bot.autoping_state(bot.load_state(111))
+    assert cfg["channel_ids"] == [10, 20]
+    assert len(it.response.sent) == 1
+    _, kwargs = it.response.sent[0]
+    assert "Already 2 channels" in kwargs["embed"].title
 
 
 def test_autoping_panel_test_button_sends_ping(tmp_path, monkeypatch):
@@ -2893,8 +3052,17 @@ def test_autoping_status_lines_show_channel_and_message():
     state = _state_with_autoping(message="hi {user}")
     lines = bot._autoping_status_lines(guild, state)
     assert "Autoping: on" in lines
-    assert "Channel: #welcome" in lines
+    assert "Channels: #welcome" in lines
     assert "Message: hi {user}" in lines
+
+
+def test_autoping_status_lines_show_both_channels():
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    state = _state_with_autoping(channel_ids=[10, 20], message="hi {user}")
+    lines = bot._autoping_status_lines(guild, state)
+    assert "Channels: #welcome, #gws" in lines
 
 
 def test_dm_summary_lines_include_autoping():

@@ -901,21 +901,116 @@ def welcome_dm_already_sent(state: dict, user_id: int) -> bool:
 
 AUTOPING_DEFAULT_MESSAGE = "{user} welcome to {server}!"
 
+AUTOPING_MAX_CHANNELS = 2
+
 
 def default_autoping_state() -> dict:
-    return {"enabled": False, "channel_id": None, "message": None}
+    return {"enabled": False, "channel_ids": [], "message": None}
 
 
 def autoping_state(state: dict) -> dict:
-    """Return state['autoping'], migrating/merging defaults in place."""
+    """Return state['autoping'], migrating/merging defaults in place.
+    Old saves stored one channel as ``channel_id`` — that loads as a
+    one-item ``channel_ids`` list. ``channel_id`` is kept in sync
+    with the first channel for any legacy readers."""
     cfg = state.get("autoping")
     if not isinstance(cfg, dict):
         cfg = {}
         state["autoping"] = cfg
+    if "channel_ids" not in cfg:
+        old = cfg.get("channel_id")
+        cfg["channel_ids"] = [int(old)] if isinstance(old, int) and old else []
+    ids = cfg.get("channel_ids")
+    if isinstance(ids, int):
+        ids = [ids]
+    if not isinstance(ids, list):
+        ids = []
+    seen = []
+    for value in ids:
+        try:
+            ivalue = int(value)
+        except (TypeError, ValueError):
+            continue
+        if ivalue and ivalue not in seen:
+            seen.append(ivalue)
+    cfg["channel_ids"] = seen[:AUTOPING_MAX_CHANNELS]
+    if cfg["channel_ids"]:
+        cfg["channel_id"] = cfg["channel_ids"][0]
+    else:
+        cfg.pop("channel_id", None)
     for key, value in default_autoping_state().items():
         if key not in cfg:
             cfg[key] = value
     return cfg
+
+
+def autoping_channel_ids(cfg: dict) -> list:
+    """The autoping channels for this guild, in order (max 2)."""
+    return list((cfg or {}).get("channel_ids") or [])
+
+
+def autoping_add_channel(cfg: dict, channel_id: int) -> str:
+    """Add a channel: 'added', 'already' or 'full' (max 2)."""
+    ids = autoping_channel_ids(cfg)
+    channel_id = int(channel_id)
+    if channel_id in ids:
+        return "already"
+    if len(ids) >= AUTOPING_MAX_CHANNELS:
+        return "full"
+    ids.append(channel_id)
+    cfg["channel_ids"] = ids
+    cfg["channel_id"] = ids[0]
+    return "added"
+
+
+def autoping_remove_channel(cfg: dict, channel_id: int) -> bool:
+    """Remove a channel. Returns False if it wasn't set. Removing
+    the last channel turns autoping off (nothing left to ping in)."""
+    ids = [i for i in autoping_channel_ids(cfg) if i != int(channel_id)]
+    if len(ids) == len(autoping_channel_ids(cfg)):
+        return False
+    cfg["channel_ids"] = ids
+    if ids:
+        cfg["channel_id"] = ids[0]
+    else:
+        cfg.pop("channel_id", None)
+    if not ids:
+        cfg["enabled"] = False
+    return True
+
+
+def autoping_channels_action(cfg: dict, action: str, channel_id=None):
+    """Shared list/add/remove logic for /autoping channels (slash +
+    prefix). Returns (is_error, title, description). Mutates cfg;
+    the caller saves state + logs. Adding a channel turns autoping
+    on, like /autoping set does."""
+    ids = autoping_channel_ids(cfg)
+    if action == "list":
+        if not ids:
+            return False, "Autoping channels", "No channels set — `/autoping set #channel` to add one."
+        status = "on" if cfg.get("enabled") else "off"
+        return False, "Autoping channels", "Channels: " + ", ".join(f"<#{i}>" for i in ids) + " — autoping is " + status + "."
+    if action == "add":
+        if channel_id is None:
+            return True, "No channel", "Pick a channel to add — `/autoping channels add #channel`."
+        result = autoping_add_channel(cfg, int(channel_id))
+        if result == "already":
+            return False, "Already set", f"<#{int(channel_id)}> is already an autoping channel."
+        if result == "full":
+            return True, "Already 2 channels", "Remove one first — `/autoping channels remove #channel`."
+        cfg["enabled"] = True
+        now = autoping_channel_ids(cfg)
+        return False, "Channel added", "New members will be pinged in " + ", ".join(f"<#{i}>" for i in now) + "."
+    if action == "remove":
+        if channel_id is None:
+            return True, "No channel", "Pick a channel to remove — `/autoping channels remove #channel`."
+        if not autoping_remove_channel(cfg, int(channel_id)):
+            return True, "Not set", f"<#{int(channel_id)}> isn't an autoping channel."
+        now = autoping_channel_ids(cfg)
+        if not now:
+            return False, "Channel removed", "No channels left — autoping is off now."
+        return False, "Channel removed", "Still pinging in " + ", ".join(f"<#{i}>" for i in now) + "."
+    return True, "Unknown action", "Use `list`, `add` or `remove`."
 
 
 def autoping_message(cfg: dict, user_mention, username, server_name,
@@ -930,13 +1025,15 @@ def autoping_message(cfg: dict, user_mention, username, server_name,
 def _autoping_status_lines(guild, state) -> list:
     """Short status lines for /autoping status (slash + prefix)."""
     cfg = autoping_state(state)
-    channel_id = cfg.get("channel_id")
-    get_channel = getattr(guild, "get_channel", None)
-    ch = get_channel(channel_id) if callable(get_channel) and channel_id else None
-    channel_text = ch.mention if ch else (f"<#{channel_id}>" if channel_id else "not set")
+    get_channel = getattr(guild, "get_channel", None) if guild is not None else None
+    texts = []
+    for cid in autoping_channel_ids(cfg):
+        ch = get_channel(cid) if callable(get_channel) else None
+        texts.append(ch.mention if ch else f"<#{cid}>")
+    channel_text = ", ".join(texts) if texts else "not set"
     return [
         f"Autoping: {'on' if cfg.get('enabled') else 'off'}",
-        f"Channel: {channel_text}",
+        f"Channels: {channel_text}",
         f"Message: {(cfg.get('message') or AUTOPING_DEFAULT_MESSAGE)[:120]}",
     ]
 
@@ -1908,7 +2005,8 @@ def build_help_embed(user):
                 ("Welcome DMs", "`/dmsetup` — pick roles, templates, timeout\n"
                  "`/welcome dm set <message>` then `/welcome dm enable`\n"
                  "`/welcome dm wait on` — hold the DM until they pick a role\n"
-                 "`/autoping panel` — setup panel • `/autoping simulate` — test ping", False),
+                 "`/autoping panel` — setup panel • `/autoping simulate` — test ping\n"
+                 "`/autoping channels list` — up to 2 channels", False),
                 ("Mass DMs", "`/dmall <message>` or `/dmrole @role <message>`\n"
                  "Confirm first — the other owner approves in DM (Elijah bypasses)", False),
                 ("Logs", "`/logwebhook status` — logs go through 🪄's own webhook\n"
@@ -2956,36 +3054,34 @@ async def _send_autoping(guild, state, member, *, force: bool = False) -> str:
     cfg = autoping_state(state)
     if not cfg.get("enabled") and not force:
         return "disabled"
-    channel_id = cfg.get("channel_id")
-    if not channel_id:
+    channel_ids = autoping_channel_ids(cfg)
+    if not channel_ids:
         return "no_channel"
     log_channel_id = _dm_log_channel_id(state) or state.get("log_channel_id")
-    channel = guild.get_channel(channel_id) if guild is not None else None
-    if channel is None:
-        await send_log(guild, state, "Autoping failed",
-                       f"Autoping channel <#{channel_id}> is gone — pick a new one with `/autoping set`.",
-                       actor=member, channel_id=log_channel_id)
-        return "failed"
     text = autoping_message(cfg, member.mention, member.name, guild.name,
                             getattr(guild, "member_count", 0) or 0)
     # Plain text only — no embed. Keep the ping even if the custom
     # message left out {user}: prepend the mention in that case.
     content = text if member.mention in text else f"{member.mention} {text}"
-    try:
-        sent = await channel.send(content=content)
-    except discord.DiscordException:
-        await send_log(guild, state, "Autoping failed",
-                       f"Couldn't post in <#{channel_id}> — check I can send messages there.",
-                       actor=member, channel_id=log_channel_id)
-        return "failed"
-    except Exception:
-        await send_log(guild, state, "Autoping failed",
-                       f"Couldn't post in <#{channel_id}> — check I can send messages there.",
-                       actor=member, channel_id=log_channel_id)
-        return "failed"
-    # Small and quick: the plain ping deletes itself after 10 seconds.
-    _schedule_autoping_delete(sent)
-    return "sent"
+    sent_any = False
+    for channel_id in channel_ids:
+        channel = guild.get_channel(channel_id) if guild is not None else None
+        if channel is None:
+            await send_log(guild, state, "Autoping failed",
+                           f"Autoping channel <#{channel_id}> is gone — pick a new one with `/autoping set`.",
+                           actor=member, channel_id=log_channel_id)
+            continue
+        try:
+            sent = await channel.send(content=content)
+        except Exception:
+            await send_log(guild, state, "Autoping failed",
+                           f"Couldn't post in <#{channel_id}> — check I can send messages there.",
+                           actor=member, channel_id=log_channel_id)
+            continue
+        # Small and quick: the plain ping deletes itself after 10 seconds.
+        _schedule_autoping_delete(sent)
+        sent_any = True
+    return "sent" if sent_any else "failed"
 
 
 async def simulate_autoping(guild, state, member):
@@ -3003,9 +3099,9 @@ def simulate_reply_text(state, result, was_disabled):
     """(is_error, title, description) for a simulate/test outcome.
     Shared by the panel Test button, /autoping simulate and
     ,autoping simulate — same wording everywhere."""
-    channel_id = autoping_state(state).get("channel_id")
+    channels = ", ".join(f"<#{i}>" for i in autoping_channel_ids(autoping_state(state))) or "the autoping channel"
     if result == "sent":
-        desc = f"Test ping sent in <#{channel_id}>."
+        desc = f"Test ping sent in {channels}."
         if was_disabled:
             desc += " Preview only — autoping is off, real joins won't ping."
         return False, "Test sent", desc
@@ -3013,7 +3109,7 @@ def simulate_reply_text(state, result, was_disabled):
         return True, "No channel set", "Pick a channel first — `/autoping set #channel`."
     if result == "bot":
         return True, "Can't test a bot", "Pick a real member to simulate."
-    return True, "Couldn't post", f"Check I can send messages in <#{channel_id}>."
+    return True, "Couldn't post", f"Check I can send messages in {channels}."
 
 
 def _member_like(user, guild):
@@ -3332,7 +3428,7 @@ def _dm_config_lines(guild, state) -> list:
         f"Log webhook: {describe_log_webhook(state, dm.get('log_channel_id') or state.get('log_channel_id'))}",
         f"Admin role: <@&{dm.get('admin_role_id')}> (set — no access on its own)" if dm.get("admin_role_id") else "Admin role: not set",
         f"Shared roles (network): {'on' if dm.get('shared_roles') else 'off'}",
-        f"Autoping: " + (f"on in <#{autoping_state(state).get('channel_id')}>" if autoping_state(state).get('enabled') and autoping_state(state).get('channel_id') else "off"),
+        f"Autoping: " + (f"on in " + ", ".join(f"<#{i}>" for i in autoping_channel_ids(autoping_state(state))) if autoping_state(state).get('enabled') and autoping_channel_ids(autoping_state(state)) else "off"),
         f"Footer: {dm.get('custom_footer') or 'default'}",
         f"Default template: {default_tpl[:200]}",
         f"Sent (all time): {len(dm.get('sent') or {})}  •  Pending: {len(dm.get('pending') or {})}",
@@ -3483,7 +3579,12 @@ class AutopingPanelView(_AuthorizedView):
             return
         state = load_state(self._guild_id(interaction))
         cfg = autoping_state(state)
-        cfg["channel_id"] = channel.id
+        result = autoping_add_channel(cfg, channel.id)
+        if result == "full":
+            await interaction.response.send_message(embed=rnk_error(
+                "Already 2 channels", "Remove one first — `/autoping channels remove #channel`.",
+                user=interaction.user), ephemeral=True)
+            return
         cfg["enabled"] = True
         save_state(self._guild_id(interaction), state)
         await send_log(self._guild(interaction), state, "Autoping set",
@@ -3543,7 +3644,7 @@ class AutopingPanelView(_AuthorizedView):
     async def enable_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         state = load_state(self._guild_id(interaction))
         cfg = autoping_state(state)
-        if not cfg.get("channel_id"):
+        if not autoping_channel_ids(cfg):
             await interaction.response.send_message(embed=rnk_error(
                 "No channel set", "Pick a channel first — use the dropdown above.",
                 user=interaction.user), ephemeral=True)
@@ -3624,11 +3725,13 @@ def _dm_summary_lines(guild, state) -> list:
     default_tpl = template_text(templates.get("default")) or _default_dm_template(state, _partner_name(state))
     log = f"<#{dm.get('log_channel_id')}>" if dm.get("log_channel_id") else "not set"
     ap = autoping_state(state)
+    ap_ids = autoping_channel_ids(ap)
+    ap_text = ", ".join(f"<#{i}>" for i in ap_ids)
     ap_line = "Autoping: off"
-    if ap.get("enabled") and ap.get("channel_id"):
-        ap_line = f"Autoping: on in <#{ap.get('channel_id')}>"
-    elif ap.get("channel_id"):
-        ap_line = f"Autoping: off (channel <#{ap.get('channel_id')}> set)"
+    if ap.get("enabled") and ap_ids:
+        ap_line = f"Autoping: on in {ap_text}"
+    elif ap_ids:
+        ap_line = f"Autoping: off (channels {ap_text} set)"
     return [
         "Roles: " + (", ".join(roles) if roles else "none set — nobody gets a DM yet"),
         "Need all of: " + (", ".join(required) if required else "none — any one role triggers"),
@@ -4081,14 +4184,18 @@ async def autoping_set_slash(interaction: discord.Interaction, channel: discord.
             await interaction.response.send_message(embed=rnk_error("Invalid message", str(e), user=interaction.user), ephemeral=True)
             return
         cfg["message"] = message
-    cfg["channel_id"] = channel.id
+    if autoping_add_channel(cfg, channel.id) == "full":
+        await interaction.response.send_message(embed=rnk_error(
+            "Already 2 channels", "Remove one first — `/autoping channels remove #channel`.",
+            user=interaction.user), ephemeral=True)
+        return
     cfg["enabled"] = True
     save_state(interaction.guild_id, state)
     await send_log(interaction.guild, state, "Autoping set",
                    f"New members will be pinged in {channel.mention}.",
                    actor=interaction.user,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    desc = f"New members get pinged in {channel.mention}."
+    desc = "New members get pinged in " + ", ".join(f"<#{i}>" for i in autoping_channel_ids(cfg)) + "."
     if warning:
         desc += f"\n{warning}"
     await interaction.response.send_message(embed=rnk_success("Autoping on", desc, user=interaction.user), ephemeral=True)
@@ -4099,7 +4206,7 @@ async def autoping_set_slash(interaction: discord.Interaction, channel: discord.
 async def autoping_enable_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
     cfg = autoping_state(state)
-    if not cfg.get("channel_id"):
+    if not autoping_channel_ids(cfg):
         await interaction.response.send_message(embed=rnk_error(
             "No channel set", "Set a channel first — `/autoping set #channel`.",
             user=interaction.user), ephemeral=True)
@@ -4107,7 +4214,7 @@ async def autoping_enable_slash(interaction: discord.Interaction):
     cfg["enabled"] = True
     save_state(interaction.guild_id, state)
     await interaction.response.send_message(embed=rnk_success(
-        "Autoping on", f"New members get pinged in <#{cfg['channel_id']}>.",
+        "Autoping on", "New members get pinged in " + ", ".join(f"<#{i}>" for i in autoping_channel_ids(cfg)) + ".",
         user=interaction.user), ephemeral=True)
 
 
@@ -4130,6 +4237,27 @@ async def autoping_status_slash(interaction: discord.Interaction):
     await interaction.response.send_message(embed=rnk_status(
         "Autoping", "\n".join(_autoping_status_lines(interaction.guild, state)),
         user=interaction.user), ephemeral=True)
+
+
+@autoping_group.command(name="channels", description="List, add or remove autoping channels (max 2)")
+@app_commands.describe(action="list, add or remove a channel",
+                        channel="Channel to add or remove (not needed for list)")
+@app_commands.choices(action=[app_commands.Choice(name="list", value="list"),
+                              app_commands.Choice(name="add", value="add"),
+                              app_commands.Choice(name="remove", value="remove")])
+@_slash_dm_admin()
+async def autoping_channels_slash(interaction: discord.Interaction, action: str, channel: discord.TextChannel = None):
+    state = load_state(interaction.guild_id)
+    cfg = autoping_state(state)
+    is_error, title, desc = autoping_channels_action(cfg, action, channel.id if channel else None)
+    if not is_error:
+        save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Autoping channels",
+                       desc, actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    embed = (rnk_error(title, desc, user=interaction.user) if is_error
+             else rnk_success(title, desc, user=interaction.user))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @autoping_group.command(name="panel", description="Post the autoping setup panel (channel, message, on/off, test)")
@@ -4178,8 +4306,8 @@ async def autoping_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, embed=rnk_info(
         "autoping",
         "Usage: `,autoping set #channel [message]` / `,autoping enable` / "
-        "`,autoping disable` / `,autoping status` / `,autoping panel [#channel]` / "
-        "`,autoping simulate [@user]`",
+        "`,autoping disable` / `,autoping status` / `,autoping channels list|add|remove [#channel]` / "
+        "`,autoping panel [#channel]` / `,autoping simulate [@user]`",
         user=ctx.author))
 
 
@@ -4196,14 +4324,18 @@ async def autoping_set_prefix(ctx: commands.Context, channel: discord.TextChanne
             await _prefix_reply(ctx, embed=rnk_error("Invalid message", str(e), user=ctx.author))
             return
         cfg["message"] = message
-    cfg["channel_id"] = channel.id
+    if autoping_add_channel(cfg, channel.id) == "full":
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Already 2 channels", "Remove one first — `,autoping channels remove #channel`.",
+            user=ctx.author))
+        return
     cfg["enabled"] = True
     save_state(ctx.guild.id, state)
     await send_log(ctx.guild, state, "Autoping set",
                    f"New members will be pinged in {channel.mention}.",
                    actor=ctx.author,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    desc = f"New members get pinged in {channel.mention}."
+    desc = "New members get pinged in " + ", ".join(f"<#{i}>" for i in autoping_channel_ids(cfg)) + "."
     if warning:
         desc += f"\n{warning}"
     await _prefix_reply(ctx, embed=rnk_success("Autoping on", desc, user=ctx.author))
@@ -4214,7 +4346,7 @@ async def autoping_set_prefix(ctx: commands.Context, channel: discord.TextChanne
 async def autoping_enable_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     cfg = autoping_state(state)
-    if not cfg.get("channel_id"):
+    if not autoping_channel_ids(cfg):
         await _prefix_reply(ctx, embed=rnk_error(
             "No channel set", "Set a channel first — `,autoping set #channel`.",
             user=ctx.author))
@@ -4222,7 +4354,7 @@ async def autoping_enable_prefix(ctx: commands.Context):
     cfg["enabled"] = True
     save_state(ctx.guild.id, state)
     await _prefix_reply(ctx, embed=rnk_success(
-        "Autoping on", f"New members get pinged in <#{cfg['channel_id']}>.",
+        "Autoping on", "New members get pinged in " + ", ".join(f"<#{i}>" for i in autoping_channel_ids(cfg)) + ".",
         user=ctx.author))
 
 
@@ -4245,6 +4377,22 @@ async def autoping_status_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, embed=rnk_status(
         "Autoping", "\n".join(_autoping_status_lines(ctx.guild, state)),
         user=ctx.author))
+
+
+@autoping_prefix.command(name="channels")
+@_prefix_dm_admin()
+async def autoping_channels_prefix(ctx: commands.Context, action: str = "list", channel: discord.TextChannel = None):
+    state = load_state(ctx.guild.id)
+    cfg = autoping_state(state)
+    is_error, title, desc = autoping_channels_action(cfg, action.lower(), channel.id if channel else None)
+    if not is_error:
+        save_state(ctx.guild.id, state)
+        await send_log(ctx.guild, state, "Autoping channels",
+                       desc, actor=ctx.author,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    embed = (rnk_error(title, desc, user=ctx.author) if is_error
+             else rnk_success(title, desc, user=ctx.author))
+    await _prefix_reply(ctx, embed=embed)
 
 
 @autoping_prefix.command(name="panel")
