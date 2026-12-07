@@ -3344,3 +3344,94 @@ def test_dm_config_lines_show_welcome_dm_wait():
     joined = "\n".join(lines)
     assert "Welcome DM: on" in joined
     assert "Wait for roles: on" in joined
+
+
+# ============================================ default-template fallback =====
+# Members with no eligible role get the default template once, on their
+# first non-@everyone role. No toggle, no new command — always on.
+
+def test_fallback_dm_applies_only_without_eligible_role():
+    dm = bot.default_dm_state()
+    dm["eligible_roles"] = [20]
+    assert bot.fallback_dm_applies(dm, [10], True) is True
+    assert bot.fallback_dm_applies(dm, [20], True) is False  # has the role
+    assert bot.fallback_dm_applies(dm, [10], False) is False  # no role yet
+    dm["required_roles"] = [20, 30]
+    assert bot.fallback_dm_applies(dm, [10], True) is False  # must-have not met
+
+
+def test_fallback_sends_default_template_once(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    member = _FakeSendMember([_FakeRole(10, "Verified")])
+    guild = _FakeSendGuild(None, member)
+    state = bot.default_state()
+    bot.dm_state(state).update(eligible_roles=[20], templates={})
+    bot.save_state(999, state)
+    status = asyncio.run(bot._send_gated_dm(guild, member, 0, ""))
+    assert status == "sent"
+    assert len(member.sent) == 1
+    assert "Fugazi" in member.sent[0].description
+    assert bot.load_state(999)["dm"]["sent"]["111"]["role_id"] == 0
+
+
+def _fallback_state(tmp_path):
+    state = bot.default_state()
+    bot.dm_state(state).update(eligible_roles=[20], templates={})
+    bot.save_state(111, state)
+
+
+def test_first_role_gain_without_eligible_role_queues_default(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    _fallback_state(tmp_path)
+    queued = []
+
+    async def _capture(gid, uid, rid=None, rname=""):
+        queued.append((gid, uid, rid, rname))
+    monkeypatch.setattr(bot, "_enqueue_gated_dm", _capture)
+    guild = _fake_wait_guild()
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    asyncio.run(bot.on_member_update(before, after))
+    assert queued == [(111, 5, 0, "")]  # role_id 0 = default-template fallback
+
+
+def test_second_role_gain_does_not_resend_fallback(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    _fallback_state(tmp_path)
+    queued = []
+
+    async def _capture(gid, uid, rid=None, rname=""):
+        queued.append((gid, uid, rid, rname))
+    monkeypatch.setattr(bot, "_enqueue_gated_dm", _capture)
+    guild = _fake_wait_guild()
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    asyncio.run(bot.on_member_update(before, after))
+    assert len(queued) == 1
+    # They got the DM (sent-once record) — a second role gain sends nothing.
+    saved = bot.load_state(111)
+    bot.dm_state(saved)["sent"] = {"5": {"at": "2026-12-06T00:00:00+00:00", "role_id": 0}}
+    bot.save_state(111, saved)
+    before2 = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
+    after2 = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified"), _FakeRole(30, "Day Ones")])
+    asyncio.run(bot.on_member_update(before2, after2))
+    assert len(queued) == 1
+
+
+def test_eligible_member_still_gets_role_template_only(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    _fallback_state(tmp_path)
+    queued = []
+
+    async def _capture(gid, uid, rid=None, rname=""):
+        queued.append((gid, uid, rid, rname))
+    monkeypatch.setattr(bot, "_enqueue_gated_dm", _capture)
+    guild = _fake_wait_guild()
+    before = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone")])
+    after = _FakeWaitMember(guild, roles=[_FakeRole(111, "@everyone"), _FakeRole(20, "female")])
+    asyncio.run(bot.on_member_update(before, after))
+    assert queued == [(111, 5, 20, "Day Ones")]  # role template, not the fallback

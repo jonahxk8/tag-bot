@@ -449,6 +449,24 @@ def required_roles_met(dm: dict, member_role_ids) -> bool:
     return all(int(r) in member_set for r in required)
 
 
+def fallback_dm_applies(dm: dict, member_role_ids, has_non_everyone_role: bool) -> bool:
+    """Pure check for the fallback DM. Fires only when ALL of these
+    hold: the member has at least one non-@everyone role, the
+    required-roles gate is met, and they have NO eligible role.
+    The required-gate check is what keeps the must-have roles
+    safe: a member who hasn't met them yet stays pending for the
+    role-gated DM and never gets the fallback instead. (Callers also
+    require _choose_dm_for_member to return no role, which covers
+    network shared roles that this pure check can't see.)"""
+    if not has_non_everyone_role:
+        return False
+    if not required_roles_met(dm, member_role_ids):
+        return False
+    member_set = {int(r) for r in (member_role_ids or [])}
+    eligible = (dm or {}).get("eligible_roles") or []
+    return not any(int(r) in member_set for r in eligible)
+
+
 # ------------------------------------------- per-template required roles ---
 # A template entry in dm['templates'] is either a plain string (the old
 # format — still fully supported) or a dict:
@@ -2876,7 +2894,13 @@ async def _send_gated_dm(guild, member, role_id=None, role_name=""):
     partner_name = _partner_name(state)
     tpl, rid, rname = _choose_dm_for_member(guild, state, member)
     if rid is None:
-        return "no_role"
+        # Fallback, queued with role_id 0 (see on_member_update):
+        # no eligible role, so the default template sends once.
+        # 0 is never a real role ID.
+        if role_id == 0:
+            tpl, rid, rname = None, 0, ""
+        else:
+            return "no_role"
     member_roles = [int(r.id) for r in getattr(member, "roles", [])]
     template = tpl if tpl is not None else _default_dm_template_for(state, partner_name, member_roles)
     text, had_ping = _render_gated_dm(guild, state, member, template, rname, partner_name)
@@ -2892,7 +2916,8 @@ async def _send_gated_dm(guild, member, role_id=None, role_name=""):
         _record_dm_event(state, "sent", member.id)
         save_state(guild.id, state)
         await _log_dm(guild, state, "Welcome DM sent",
-                      f"<@{member.id}> got the welcome DM (role **{rname}**).",
+                      f"<@{member.id}> got the welcome DM"
+                      + (f" (role **{rname}**)." if rname else " (default template)."),
                       actor=member)
     elif status == "closed":
         _record_dm_event(state, "failed", member.id)
@@ -3324,6 +3349,17 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         if not required_roles_met(dm, after_ids):
             await _log_dm(guild, state, "Required roles not met — still pending",
                           f"<@{after.id}> gained a role but doesn't have all required roles yet.",
+                          actor=after)
+            return
+        # No eligible role: on their FIRST non-@everyone role, they
+        # get the default template once (role_id 0 = fallback).
+        if (fallback_dm_applies(dm, after_ids, member_has_non_everyone_role(after))
+                and not member_has_non_everyone_role(before)):
+            dm["pending"].pop(str(after.id), None)
+            save_state(guild.id, state)
+            await _enqueue_gated_dm(guild.id, after.id, 0, "")
+            await _log_dm(guild, state, "Welcome DM queued",
+                          f"<@{after.id}> gained a role — default welcome DM queued.",
                           actor=after)
         return
     dm["pending"].pop(str(after.id), None)
