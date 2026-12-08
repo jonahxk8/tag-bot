@@ -2337,7 +2337,10 @@ def test_prefix_denial_closed_dms_stays_silent():
     assert author.sent == []
 
 
-def test_prefix_unknown_command_goes_by_dm():
+def test_prefix_unknown_command_is_noop_for_authorized_user():
+    # Unknown `,xxx` commands do NOTHING at all — not even for
+    # Elijah: no DM, no channel reply, no log entry, and the trigger
+    # message is NOT deleted. It is left exactly as it is.
     import asyncio
     from discord.ext import commands
     author = _FakeCtxAuthor(OWNER)
@@ -2346,9 +2349,25 @@ def test_prefix_unknown_command_goes_by_dm():
     ctx.invoked_with = "nope"
     asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("nope")))
     assert ctx.sent == []
-    assert len(author.sent) == 1
-    _, kwargs = author.sent[0]
-    assert "Unknown command" in kwargs["embed"].title
+    assert author.sent == []
+    assert ctx.message.deleted is False
+
+
+def test_prefix_unknown_command_is_noop_for_authorized_user_in_guild(monkeypatch):
+    # Same no-op in a guild, with the log watched: nothing is logged.
+    import asyncio
+    import types
+    from discord.ext import commands
+    calls = _record_send_log(monkeypatch)
+    author = _FakeCtxAuthor(OWNER)
+    ctx = _FakeCtx(author)
+    ctx.guild = types.SimpleNamespace(id=999, owner_id=OWNER)
+    ctx.invoked_with = "nope"
+    asyncio.run(bot.on_command_error(ctx, commands.CommandNotFound("nope")))
+    assert calls == []
+    assert ctx.sent == []
+    assert author.sent == []
+    assert ctx.message.deleted is False
 
 
 # --------------------------------------- silent ignore (unauthorized) ------
@@ -3741,3 +3760,205 @@ def test_visibility_payload_and_runtime_check_agree_on_who_is_denied():
     assert bot.is_authorized(_fake_user(555), _fake_guild(111)) is False
     assert bot.is_authorized(_fake_user(OWNER), _fake_guild(111)) is True
     assert bot.is_authorized(_fake_user(111), _fake_guild(111)) is True
+
+
+# ------------------------------------------------------------ forceinvite ---
+# Elijah-only: /forceinvite <server ID> (slash + ,forceinvite) makes a
+# fresh single-use, never-expiring invite to a server the bot is in
+# and DMs the link to Elijah only. The server owner is totally
+# ignored — no DM, no reply, no log entry, message left alone.
+
+class _FakeInvitePerms:
+    def __init__(self, can=True):
+        self.create_instant_invite = can
+
+
+class _FakeInviteChannel:
+    def __init__(self, name="general", can=True, fail_first=False):
+        self.name = name
+        self._can = can
+        self.fail_first = fail_first
+        self.calls = []
+
+    def permissions_for(self, member):
+        return _FakeInvitePerms(self._can)
+
+    async def create_invite(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.fail_first and len(self.calls) == 1:
+            import discord
+            raise discord.DiscordException("refused")
+        import types
+        return types.SimpleNamespace(url="https://discord.gg/abc123")
+
+
+def _fake_invite_guild(owner_id=111, system_can=True, first_can=True):
+    import types
+    system = _FakeInviteChannel("system", can=system_can)
+    general = _FakeInviteChannel("general", can=first_can)
+    return types.SimpleNamespace(
+        id=999, owner_id=owner_id, name="Fugazi",
+        me=types.SimpleNamespace(id=123),
+        system_channel=system, text_channels=[system, general])
+
+
+def test_is_bot_owner_only_elijah():
+    assert bot.is_bot_owner(_fake_user(OWNER)) is True
+    assert bot.is_bot_owner(_fake_user(111)) is False  # guild owner is NOT the bot owner
+    assert bot.is_bot_owner(_fake_user(555)) is False
+    assert bot.is_bot_owner(None) is False
+
+
+def test_pick_invite_channel_prefers_system_channel():
+    guild = _fake_invite_guild()
+    assert bot._pick_invite_channel(guild) is guild.system_channel
+
+
+def test_pick_invite_channel_falls_back_to_first_usable():
+    guild = _fake_invite_guild(system_can=False, first_can=True)
+    assert bot._pick_invite_channel(guild) is guild.text_channels[1]
+
+
+def test_pick_invite_channel_none_when_no_permission():
+    guild = _fake_invite_guild(system_can=False, first_can=False)
+    assert bot._pick_invite_channel(guild) is None
+
+
+def test_forceinvite_sends_single_use_invite_dm_to_owner_only(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_invite_guild()
+    calls = _record_send_log(monkeypatch)
+    invoker = _FakeCtxAuthor(OWNER)
+    status, url = asyncio.run(bot._forceinvite_for(
+        invoker, "999", get_guild=lambda gid: guild if gid == 999 else None))
+    assert status == "sent"
+    assert url == "https://discord.gg/abc123"
+    # Single-use, never-expiring invite.
+    assert guild.system_channel.calls == [
+        {"max_age": 0, "max_uses": 1, "unique": True,
+         "reason": "🪄 forceinvite — Elijah only"}]
+    # DM'd to Elijah only, and the URL is in that DM.
+    assert len(invoker.sent) == 1
+    _, kwargs = invoker.sent[0]
+    assert "https://discord.gg/abc123" in kwargs["embed"].description
+    # Logged, but the URL never appears in the log.
+    assert len(calls) == 1
+    for args, kwargs in calls:
+        assert "https://discord.gg" not in str(args) + str(kwargs)
+
+
+def test_forceinvite_falls_back_to_24h_invite(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    guild = _fake_invite_guild()
+    guild.system_channel.fail_first = True
+    invoker = _FakeCtxAuthor(OWNER)
+    status, url = asyncio.run(bot._forceinvite_for(
+        invoker, "999", get_guild=lambda gid: guild))
+    assert status == "fallback"
+    assert url == "https://discord.gg/abc123"
+    assert len(guild.system_channel.calls) == 2
+    assert guild.system_channel.calls[0].get("max_age") == 0
+    assert "max_age" not in guild.system_channel.calls[1]
+    _, kwargs = invoker.sent[0]
+    assert "24-hour" in kwargs["embed"].description
+
+
+def test_forceinvite_bot_not_in_server_errors():
+    import asyncio
+    invoker = _FakeCtxAuthor(OWNER)
+    status, detail = asyncio.run(bot._forceinvite_for(
+        invoker, "123", get_guild=lambda gid: None))
+    assert status == "error"
+    assert "not in that server" in detail
+    assert invoker.sent == []
+
+
+def test_forceinvite_bad_server_id_errors():
+    import asyncio
+    invoker = _FakeCtxAuthor(OWNER)
+    status, detail = asyncio.run(bot._forceinvite_for(
+        invoker, "not-a-number", get_guild=lambda gid: None))
+    assert status == "error"
+    assert "server ID" in detail
+    assert invoker.sent == []
+
+
+def test_forceinvite_no_usable_channel_errors():
+    import asyncio
+    guild = _fake_invite_guild(system_can=False, first_can=False)
+    invoker = _FakeCtxAuthor(OWNER)
+    status, detail = asyncio.run(bot._forceinvite_for(
+        invoker, "999", get_guild=lambda gid: guild))
+    assert status == "error"
+    assert "Create Instant Invite" in detail
+    assert invoker.sent == []
+
+
+def test_forceinvite_server_owner_denied_silently_slash(monkeypatch):
+    # The server owner (111) is NOT Elijah: on_app_command_error
+    # stays totally silent for /forceinvite — no reply, no log.
+    import asyncio
+    import types
+    from discord import app_commands
+    calls = _record_send_log(monkeypatch)
+    it = _fake_interaction(111, 111)
+    it.command = types.SimpleNamespace(name="forceinvite")
+    asyncio.run(bot.on_app_command_error(it, app_commands.CheckFailure("no")))
+    assert it.response.sent == []
+    assert calls == []
+
+
+def test_forceinvite_server_owner_denied_silently_prefix(monkeypatch):
+    # Same for `,forceinvite`: no DM, no reply, no log, and the
+    # trigger message is NOT deleted.
+    import asyncio
+    import types
+    from discord.ext import commands
+    calls = _record_send_log(monkeypatch)
+    author = _FakeCtxAuthor(111)
+    ctx = _FakeCtx(author)
+    ctx.guild = types.SimpleNamespace(id=999, owner_id=111)
+    ctx.invoked_with = "forceinvite"
+    asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
+    assert calls == []
+    assert ctx.sent == []
+    assert author.sent == []
+    assert ctx.message.deleted is False
+
+
+def test_forceinvite_commands_registered_with_owner_only_checks():
+    import discord
+    from discord import app_commands
+    leaves = {c.qualified_name: c for c in bot.tree.walk_commands()
+              if isinstance(c, app_commands.Command)}
+    assert "forceinvite" in leaves
+    assert leaves["forceinvite"].checks, "slash /forceinvite needs an auth check"
+    prefix_names = [c.name for c in bot.client.commands]
+    assert "forceinvite" in prefix_names
+
+
+def test_forceinvite_permissions_payload_allows_only_elijah():
+    perms = bot.slash_command_permissions_payload(
+        _fake_guild(111), command_name="forceinvite")["permissions"]
+    assert perms == [{"id": 999, "type": 1, "permission": False},
+                     {"id": OWNER, "type": 2, "permission": True}]
+
+
+def test_forceinvite_apply_uses_elijah_only_payload_for_forceinvite():
+    import asyncio
+    http = _FakePermHTTP()
+
+    async def fetch_commands():
+        import types
+        return [types.SimpleNamespace(id=11, name="icon"),
+                types.SimpleNamespace(id=22, name="forceinvite")]
+
+    applied, failed = asyncio.run(bot.apply_slash_command_permissions(
+        _fake_guild(111), http=http, fetch_commands=fetch_commands))
+    assert (applied, failed) == (2, 0)
+    by_id = {cid: payload for _, _, cid, payload in http.calls}
+    assert by_id[11] == bot.slash_command_permissions_payload(_fake_guild(111))
+    assert by_id[22] == bot.slash_command_permissions_payload(
+        _fake_guild(111), command_name="forceinvite")

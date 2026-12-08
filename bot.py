@@ -148,6 +148,14 @@ def _rgba_to_gif_frame(frame: Image.Image, reserve_transparency: bool) -> Image.
 NOT_AUTHORIZED_MSG = "Only the bot owner and the server owner can use 🪄."
 
 
+def is_bot_owner(user) -> bool:
+    """True only for Elijah (OWNER_ID) — NOT the server owner, not
+    staff. Used by commands that are Elijah-only, like /forceinvite."""
+    if user is None:
+        return False
+    return int(getattr(user, "id", 0)) == OWNER_ID
+
+
 def is_authorized(user, guild) -> bool:
     """True only for Elijah (OWNER_ID) or the guild's owner.
     guild may be None (DM context) - then only the owner ID passes.
@@ -202,15 +210,18 @@ _SLASH_PERM_TYPE_ROLE = 1
 _SLASH_PERM_TYPE_USER = 2
 
 
-def slash_command_permissions_payload(guild) -> dict:
+def slash_command_permissions_payload(guild, *, command_name=None) -> dict:
     """Guild application-command permissions for one guild: @everyone
     (role id == guild id) denied, Elijah + the guild owner allowed.
     The owner is de-duplicated when Elijah IS the owner, and left out
-    when the guild has no owner_id. Pure function — no Discord calls."""
-    user_ids = []
-    for uid in (OWNER_ID, getattr(guild, "owner_id", None)):
-        if uid is not None and int(uid) not in user_ids:
-            user_ids.append(int(uid))
+    when the guild has no owner_id. Pure function — no Discord calls.
+    Exception: /forceinvite allows Elijah ONLY — the server owner is
+    not allowed to use it, so they are left out of its payload."""
+    user_ids = [OWNER_ID]
+    if command_name != "forceinvite":
+        owner = getattr(guild, "owner_id", None)
+        if owner is not None and int(owner) != OWNER_ID:
+            user_ids.append(int(owner))
     permissions = [{"id": int(guild.id), "type": _SLASH_PERM_TYPE_ROLE,
                     "permission": False}]
     for uid in user_ids:
@@ -248,7 +259,6 @@ async def apply_slash_command_permissions(guild, *, http=None, fetch_commands=No
     endpoint refusing a bot token with 403) counts as failed and is
     logged once per guild. http/fetch_commands are injectable for
     tests; by default they use the live client/tree."""
-    payload = slash_command_permissions_payload(guild)
     if http is None:
         http = client.http
     if fetch_commands is None:
@@ -264,6 +274,10 @@ async def apply_slash_command_permissions(guild, *, http=None, fetch_commands=No
         app_id = client.user.id
     applied = failed = 0
     for cmd in commands:
+        # Per-command payload: /forceinvite allows Elijah only, the
+        # rest allow Elijah + the guild owner.
+        payload = slash_command_permissions_payload(
+            guild, command_name=getattr(cmd, "name", None))
         try:
             await http.edit_application_command_permissions(
                 app_id, guild.id, cmd.id, payload)
@@ -3507,6 +3521,24 @@ async def on_message(message: discord.Message):
 # global prefix check enforce this on every command; the per-command
 # checks below are defense in depth.
 
+def _slash_owner_only():
+    """Elijah-only slash gate — NOT the server owner, not staff.
+    Used by /forceinvite. The global interaction check still lets
+    the server owner through to the command, so this check raises
+    CheckFailure for them — on_app_command_error stays silent for
+    /forceinvite (see the special case there)."""
+    async def predicate(interaction: discord.Interaction):
+        return is_bot_owner(interaction.user)
+    return app_commands.check(predicate)
+
+
+def _prefix_owner_only():
+    """Elijah-only prefix gate — same as _slash_owner_only, for `,`."""
+    async def predicate(ctx: commands.Context):
+        return is_bot_owner(ctx.author)
+    return commands.check(predicate)
+
+
 def _slash_dm_admin():
     async def predicate(interaction: discord.Interaction):
         if interaction.guild is None:
@@ -6390,6 +6422,11 @@ async def on_guild_update(before, after):
 
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    # /forceinvite is Elijah-only: the server owner is totally ignored
+    # too — no denial embed, no DM, no followup, no log entry.
+    _cmd = getattr(interaction, "command", None)
+    if getattr(_cmd, "name", None) == "forceinvite" and not is_bot_owner(interaction.user):
+        return
     # Unauthorized users are totally ignored — no denial embed, no DM,
     # no followup, no log entry.
     if not is_authorized(interaction.user, interaction.guild):
@@ -6433,8 +6470,146 @@ async def help_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, build_help_embed(ctx.author))
 
 
+# ---------------------------------------------------------- forceinvite ----
+# Elijah-only: DM yourself a fresh invite to a server the bot is in.
+# The server owner, staff and everyone else are totally ignored —
+# no DM, no reply, no log entry, and their trigger message is NOT
+# deleted (see the /forceinvite special cases in on_command_error
+# and on_app_command_error). The invite URL is only ever DM'd to
+# Elijah — it never appears in a log, a channel reply, or an
+# ephemeral confirmation.
+
+def _pick_invite_channel(guild):
+    """First usable text channel for an invite: the system channel if
+    the bot can create an invite there, else the first text channel
+    it can. Returns None when there is no usable channel."""
+    channels = []
+    system = getattr(guild, "system_channel", None)
+    if system is not None:
+        channels.append(system)
+    for ch in (getattr(guild, "text_channels", None) or []):
+        if ch not in channels:
+            channels.append(ch)
+    me = getattr(guild, "me", None)
+    for ch in channels:
+        try:
+            perms = ch.permissions_for(me) if me is not None else None
+            if perms is None or getattr(perms, "create_instant_invite", False):
+                return ch
+        except Exception:
+            continue
+    return None
+
+
+async def _create_force_invite(guild):
+    """Create a single-use, never-expiring invite to `guild`.
+    Returns (url, fell_back, error): on success url is set and
+    fell_back says whether the unlimited invite was refused and a
+    standard 24h invite was made instead; on failure url is None
+    and error explains why. Never raises."""
+    channel = _pick_invite_channel(guild)
+    if channel is None:
+        return None, False, "no usable channel"
+    try:
+        invite = await channel.create_invite(
+            max_age=0, max_uses=1, unique=True,
+            reason="🪄 forceinvite — Elijah only")
+        return invite.url, False, None
+    except Exception:
+        pass
+    try:
+        invite = await channel.create_invite(
+            reason="🪄 forceinvite — Elijah only")
+        return invite.url, True, None
+    except Exception as e:
+        return None, False, str(e) or "could not create invite"
+
+
+async def _forceinvite_for(invoker, server_id, *, get_guild=None):
+    """Core forceinvite flow. `invoker` must already be Elijah.
+    Returns ("sent"|"fallback", invite_url) or ("error", message).
+    The invite is DM'd to the invoker only; the log entry names the
+    server but never the invite URL. Never raises."""
+    try:
+        gid = int(str(server_id).strip())
+    except (TypeError, ValueError):
+        return "error", "Give me a server ID — a number, e.g. `/forceinvite 123456789012345678`."
+    if get_guild is None:
+        get_guild = client.get_guild
+    try:
+        guild = get_guild(gid)
+    except Exception:
+        guild = None
+    if guild is None:
+        return "error", "I'm not in that server, so I can't make an invite for it."
+    url, fell_back, error = await _create_force_invite(guild)
+    if url is None:
+        return "error", (f"I couldn't make an invite in **{getattr(guild, 'name', 'that server')}** — "
+                         "I need the Create Instant Invite permission there.")
+    note = ("\nNote: Discord refused the unlimited single-use invite, "
+            "so this one is a standard 24-hour invite instead.") if fell_back else ""
+    try:
+        await invoker.send(embed=rnk_success(
+            "Invite ready",
+            f"Here's your invite to **{getattr(guild, 'name', 'that server')}**:\n{url}{note}",
+            user=invoker))
+    except discord.DiscordException:
+        return "error", "I made the invite but I couldn't DM it to you — your DMs are closed."
+    except Exception:
+        return "error", "I made the invite but I couldn't DM it to you."
+    try:
+        state = load_state(guild.id)
+        await send_log(guild, state, "Force invite created",
+                       f"Single-use invite to {getattr(guild, 'name', 'that server')} made for Elijah."
+                       + (" (24h fallback — the unlimited one was refused.)" if fell_back else ""),
+                       actor=invoker,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    except Exception:
+        pass
+    return ("fallback" if fell_back else "sent"), url
+
+
+@tree.command(name="forceinvite", description="DM yourself a fresh invite to a server (Elijah only)")
+@app_commands.describe(server_id="Server ID — right-click the server → Copy Server ID")
+@_slash_owner_only()
+async def forceinvite_slash(interaction: discord.Interaction, server_id: str):
+    status, detail = await _forceinvite_for(interaction.user, server_id)
+    if status == "error":
+        await interaction.response.send_message(
+            embed=rnk_error("Force invite failed", detail,
+                            user=interaction.user), ephemeral=True)
+        return
+    await interaction.response.send_message(
+        embed=rnk_success("Invite sent", "Check your DMs.",
+                          user=interaction.user), ephemeral=True)
+
+
+@client.command(name="forceinvite")
+@_prefix_owner_only()
+async def forceinvite_prefix(ctx: commands.Context, server_id: str = ""):
+    status, detail = await _forceinvite_for(ctx.author, server_id)
+    if status == "error":
+        await _prefix_reply(ctx, embed=rnk_error("Force invite failed", detail,
+                                                 user=ctx.author))
+        return
+    await _prefix_reply(ctx, embed=rnk_success("Invite sent", "Check your DMs.",
+                                               user=ctx.author))
+
+
 @client.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    # Unknown commands are a complete no-op for EVERYONE, including
+    # Elijah: no DM, no channel reply, no log entry, no message
+    # deletion — the bot does not respond or do anything at all when
+    # someone types `,something` that isn't a real command. The
+    # trigger message is left exactly as it is.
+    if isinstance(error, commands.CommandNotFound):
+        return
+    # /forceinvite is Elijah-only: the server owner is totally ignored
+    # too — no DM, no channel reply, no denial embed, no log entry,
+    # and their trigger message is NOT deleted.
+    if ctx.invoked_with == "forceinvite" and not is_bot_owner(ctx.author):
+        return
     # Total silence for unauthorized users: no DM, no channel reply,
     # no denial embed, no log entry — and their trigger message is
     # NOT deleted. Other users' messages are left alone entirely.
@@ -6442,12 +6617,6 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     # must check authorization itself here.) Authorized users keep
     # the old behaviour below.
     if not is_authorized(ctx.author, ctx.guild):
-        return
-    if isinstance(error, commands.CommandNotFound):
-        await _prefix_reply(ctx, rnk_info(
-            "Unknown command",
-            f"I don't know `,{ctx.invoked_with}` — try `,help`.",
-            user=ctx.author))
         return
     if isinstance(error, commands.CheckFailure):
         try:
