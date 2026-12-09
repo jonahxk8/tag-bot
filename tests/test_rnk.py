@@ -2611,9 +2611,9 @@ def test_help_embed_is_short():
     user = _fake_user(OWNER)
     embed = bot.build_help_embed(user)
     assert embed.title == "🪄 — how to use it"
-    assert len(embed.fields) == 5
+    assert len(embed.fields) == 6
     names = [f.name for f in embed.fields]
-    assert names == ["Icons", "Network", "Welcome DMs", "Mass DMs", "Logs"]
+    assert names == ["Icons", "Network", "Welcome DMs", "Mass DMs", "Logs", "AutoMod"]
     assert "Only the bot owner and the server owner can use 🪄." in embed.description
 
 
@@ -4054,3 +4054,227 @@ def test_network_setup_view_owner_only(tmp_path, monkeypatch):
         types.SimpleNamespace(user=owner, guild=guild))) is True
     assert asyncio.run(view.interaction_check(
         types.SimpleNamespace(user=stranger, guild=guild))) is False
+
+
+# ------------------------------------------------------------- automod ------
+
+def test_automod_languages_all_have_terms():
+    assert set(bot.AUTOMOD_LANGUAGES) == {
+        "en", "ar", "es", "pt", "fr", "de", "tr", "ru", "hi", "id", "ja", "ko"}
+    for key, (label, words) in bot.AUTOMOD_LANGUAGES.items():
+        assert label, key
+        assert len(words) >= 10, key
+        for word in words:
+            assert isinstance(word, str) and word.strip(), key
+            assert len(word) <= bot.AUTOMOD_WORD_MAX_LEN, (key, word)
+
+
+def test_automod_combined_keywords_under_discord_limit():
+    cfg = bot.automod_state(bot.default_state())
+    assert set(cfg["languages"]) == set(bot.AUTOMOD_LANGUAGES)
+    keywords = bot.automod_keywords(cfg)
+    assert len(keywords) == len(set(keywords))  # no duplicates wasting slots
+    assert len(keywords) <= bot.AUTOMOD_KEYWORD_LIMIT
+    assert len(keywords) >= 100  # all 12 languages actually contribute
+
+
+def test_automod_language_add_remove():
+    cfg = bot.automod_state(bot.default_state())
+    ok, _ = bot.automod_remove_language(cfg, "French")
+    assert ok and "fr" not in cfg["languages"]
+    ok, _ = bot.automod_remove_language(cfg, "French")
+    assert not ok  # already off
+    ok, _ = bot.automod_add_language(cfg, "french")
+    assert ok and "fr" in cfg["languages"]
+    ok, _ = bot.automod_add_language(cfg, "fr")
+    assert not ok  # already on
+    ok, msg = bot.automod_add_language(cfg, "Klingon")
+    assert not ok and "Unknown language" in msg
+    ok, msg = bot.automod_remove_language(cfg, "xx")
+    assert not ok and "Unknown language" in msg
+
+
+def test_automod_cannot_remove_last_language():
+    cfg = bot.automod_state(bot.default_state())
+    for lang in list(cfg["languages"])[:-1]:
+        ok, _ = bot.automod_remove_language(cfg, lang)
+        assert ok
+    assert cfg["languages"] == ["ko"]
+    ok, msg = bot.automod_remove_language(cfg, "ko")
+    assert not ok and "last language" in msg
+    assert cfg["languages"] == ["ko"]
+
+
+def test_automod_allowlist_add_remove_list():
+    cfg = bot.automod_state(bot.default_state())
+    ok, _ = bot.automod_allow_add(cfg, "  Hell  ")
+    assert ok and cfg["allowlist"] == ["hell"]
+    ok, _ = bot.automod_allow_add(cfg, "HELL")
+    assert not ok  # duplicate, case-insensitive
+    ok, msg = bot.automod_allow_add(cfg, "x" * 61)
+    assert not ok and "Too long" in msg
+    ok, _ = bot.automod_allow_add(cfg, "")
+    assert not ok
+    ok, _ = bot.automod_allow_remove(cfg, "hell")
+    assert ok and cfg["allowlist"] == []
+    ok, _ = bot.automod_allow_remove(cfg, "hell")
+    assert not ok
+
+
+def test_automod_trigger_and_actions():
+    cfg = bot.automod_state(bot.default_state())
+    bot.automod_allow_add(cfg, "hell")
+    trigger = bot.automod_trigger(cfg)
+    assert trigger.type == discord.AutoModRuleTriggerType.keyword
+    assert trigger.keyword_filter == bot.automod_keywords(cfg)
+    assert trigger.allow_list == ["hell"]
+    actions = bot.automod_actions()
+    assert len(actions) == 1
+    assert actions[0].type == discord.AutoModRuleActionType.block_message
+
+
+def test_automod_find_rule_by_name():
+    import types
+    rules = [types.SimpleNamespace(name="Other Rule", id=1),
+             types.SimpleNamespace(name=bot.AUTOMOD_RULE_NAME, id=2)]
+    assert bot.find_automod_rule(rules).id == 2
+    assert bot.find_automod_rule(rules[:1]) is None
+    assert bot.find_automod_rule([]) is None
+
+
+def test_automod_status_lines():
+    import types
+    state = bot.default_state()
+    lines = bot.automod_status_lines(types.SimpleNamespace(id=1), state)
+    assert any("not set up" in line for line in lines)
+    assert any("Languages on (12/12)" in line for line in lines)
+    assert any("Allowed words: none" in line for line in lines)
+    cfg = bot.automod_state(state)
+    cfg["rule_id"] = 99
+    bot.automod_allow_add(cfg, "hell")
+    lines = bot.automod_status_lines(types.SimpleNamespace(id=1), state)
+    assert any("block message" in line for line in lines)
+    assert any("`hell`" in line for line in lines)
+
+
+class _FakeAutoModRule:
+    def __init__(self, name, rule_id):
+        self.name = name
+        self.id = rule_id
+        self.edited = None
+        self.deleted = False
+
+    async def edit(self, **kwargs):
+        self.edited = kwargs
+
+    async def delete(self, **kwargs):
+        self.deleted = True
+
+
+class _FakeAutoModGuild:
+    def __init__(self, rules=None, manage_guild=True):
+        import types
+        self.id = 111
+        self.rules = list(rules or [])
+        self.me = types.SimpleNamespace(
+            guild_permissions=types.SimpleNamespace(manage_guild=manage_guild))
+        self.created = None
+
+    async def fetch_automod_rules(self):
+        return list(self.rules)
+
+    async def create_automod_rule(self, **kwargs):
+        rule = _FakeAutoModRule(kwargs["name"], 777)
+        rule.created_with = kwargs
+        self.created = rule
+        self.rules.append(rule)
+        return rule
+
+
+def test_automod_sync_creates_rule_when_missing():
+    import asyncio
+    guild = _FakeAutoModGuild()
+    state = bot.default_state()
+    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    assert ok and "created" in msg
+    assert guild.created is not None
+    trigger = guild.created.created_with["trigger"]
+    assert trigger.keyword_filter == bot.automod_keywords(bot.automod_state(state))
+    assert guild.created.created_with["actions"][0].type == discord.AutoModRuleActionType.block_message
+    assert guild.created.created_with["enabled"] is True
+    assert bot.automod_state(state)["rule_id"] == 777
+
+
+def test_automod_sync_updates_existing_rule_instead_of_duplicate():
+    import asyncio
+    existing = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 55)
+    guild = _FakeAutoModGuild(rules=[existing])
+    state = bot.default_state()
+    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    assert ok and "updated" in msg
+    assert guild.created is None  # no new rule made
+    assert existing.edited is not None
+    assert existing.edited["enabled"] is True
+    assert bot.automod_state(state)["rule_id"] == 55
+
+
+def test_automod_sync_needs_manage_server():
+    import asyncio
+    guild = _FakeAutoModGuild(manage_guild=False)
+    state = bot.default_state()
+    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    assert not ok and "Manage Server" in msg
+    assert guild.created is None
+
+
+def test_automod_sync_forbidden_is_plain_error():
+    import asyncio
+    import discord
+
+    class _ForbiddenGuild(_FakeAutoModGuild):
+        async def fetch_automod_rules(self):
+            raise discord.Forbidden(MagicMockResponse(), "missing permissions")
+
+    def MagicMockResponse():
+        import types
+        return types.SimpleNamespace(status=403, reason="Forbidden")
+
+    guild = _ForbiddenGuild()
+    state = bot.default_state()
+    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    assert not ok and "Manage Server" in msg
+
+
+def test_automod_disable_deletes_rule_and_keeps_settings():
+    import asyncio
+    rule = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 55)
+    guild = _FakeAutoModGuild(rules=[rule])
+    state = bot.default_state()
+    bot.automod_state(state)["rule_id"] = 55
+    bot.automod_allow_add(bot.automod_state(state), "hell")
+    ok, msg = asyncio.run(bot.delete_automod_rule(guild, state))
+    assert ok and "deleted" in msg
+    assert rule.deleted is True
+    assert bot.automod_state(state)["rule_id"] is None
+    assert bot.automod_state(state)["allowlist"] == ["hell"]  # kept
+
+
+def test_automod_disable_with_no_rule():
+    import asyncio
+    guild = _FakeAutoModGuild()
+    state = bot.default_state()
+    ok, msg = asyncio.run(bot.delete_automod_rule(guild, state))
+    assert not ok and "isn't set up" in msg
+
+
+def test_automod_commands_registered():
+    automod = next((c for c in bot.tree.get_commands() if c.name == "automod"), None)
+    assert automod is not None
+    assert {"setup", "status", "disable", "languages", "language"} <= {c.name for c in automod.commands}
+    filt = next((c for c in bot.tree.get_commands() if c.name == "filter"), None)
+    assert filt is not None
+    assert {"allow"} <= {c.name for c in filt.commands}
+    prefix_auto = bot.client.all_commands["automod"]
+    assert {"setup", "status", "disable", "languages", "language"} <= {c.name for c in prefix_auto.commands}
+    prefix_filter = bot.client.all_commands["filter"]
+    assert {"allow"} <= {c.name for c in prefix_filter.commands}

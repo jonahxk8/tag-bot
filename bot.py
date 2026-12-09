@@ -1343,6 +1343,229 @@ def dm_state(state: dict) -> dict:
     return dm
 
 
+# ------------------------------------------------------------- automod ------
+# Discord AutoMod, not an in-bot filter: 🪄 creates ONE custom-keyword
+# AutoMod rule ("🪄 Filter", Block Message) in the guild and keeps it
+# in sync with the enabled languages + allowlist. Discord does the
+# blocking; 🪄 only manages the rule. Needs Manage Server on the bot.
+#
+# Discord limits (enforced here, not guessed): at most 1000 keywords
+# per custom-keyword rule, each keyword at most 60 characters. The
+# lists below are deliberately tight (~14 terms per language, ~170
+# total) — well under the cap, so every language can stay on at once.
+
+AUTOMOD_RULE_NAME = "🪄 Filter"
+AUTOMOD_KEYWORD_LIMIT = 1000  # Discord max keywords per custom-keyword rule
+AUTOMOD_WORD_MAX_LEN = 60     # Discord max length per keyword
+
+# key -> (label, [terms]). Keys are the slash-choice values; labels are
+# what users see. Terms are the most common slurs / profanity /
+# harassment words for that language — this is a blocklist for a
+# moderation filter, nothing here is aimed at anyone.
+AUTOMOD_LANGUAGES = {
+    "en": ("English", [
+        "fuck", "shit", "bitch", "bastard", "cunt", "whore", "slut",
+        "dick", "pussy", "asshole", "motherfucker", "faggot", "nigger",
+        "retard", "kill yourself",
+    ]),
+    "ar": ("Arabic", [
+        "شرموطة", "قحبة", "عاهرة", "كلب", "ابن الكلب", "حمار", "غبي",
+        "أحمق", "خرا", "زب", "كس", "يلعن", "ابن الشرموطة", "وسخ",
+    ]),
+    "es": ("Spanish", [
+        "puta", "puto", "mierda", "cabrón", "joder", "coño", "gilipollas",
+        "imbécil", "hijo de puta", "pendejo", "verga", "chinga", "culero",
+        "maldito",
+    ]),
+    "pt": ("Portuguese", [
+        "merda", "porra", "caralho", "puta", "filho da puta", "cacete",
+        "bosta", "foda-se", "desgraça", "idiota", "otário", "cu",
+    ]),
+    "fr": ("French", [
+        "merde", "putain", "con", "connard", "salope", "bordel", "enculé",
+        "fils de pute", "bite", "cul", "chier", "connasse",
+    ]),
+    "de": ("German", [
+        "Scheiße", "Scheisse", "Arschloch", "Wichser", "Hurensohn", "Fotze",
+        "Schlampe", "Dreck", "Idiot", "Schwanz", "Miststück", "Bastard",
+    ]),
+    "tr": ("Turkish", [
+        "amk", "siktir", "orospu", "piç", "salak", "gerizekalı", "yarrak",
+        "göt", "bok", "şerefsiz", "aptal", "kahpe", "amına koyayım",
+    ]),
+    "ru": ("Russian", [
+        "блядь", "сука", "хуй", "пизда", "ебать", "мудак", "пидор",
+        "говно", "дебил", "ублюдок", "нахуй", "чёрт",
+    ]),
+    "hi": ("Hindi", [
+        "madarchod", "behenchod", "chutiya", "saala", "harami", "kutta",
+        "gandu", "randi", "bakchod", "chut", "lund", "bhenchod",
+    ]),
+    "id": ("Indonesian", [
+        "anjing", "bangsat", "kontol", "memek", "tolol", "goblok",
+        "bajingan", "brengsek", "kampret", "sialan", "bodoh", "jancok",
+    ]),
+    "ja": ("Japanese", [
+        "くそ", "バカ", "死ね", "クソ", "ちくしょう", "アホ", "糞", "馬鹿",
+        "てめえ", "ふざけるな", "くたばれ", "しね",
+    ]),
+    "ko": ("Korean", [
+        "씨발", "개새끼", "병신", "좆", "미친", "바보", "죽어", "닥쳐",
+        "염병", "시발", "개년", "멍청이",
+    ]),
+}
+
+
+def automod_state(state: dict) -> dict:
+    """Return state['automod'], migrating/merging defaults in place.
+    All 12 languages on by default; old/corrupt saves fall back to all."""
+    cfg = state.get("automod")
+    if not isinstance(cfg, dict):
+        cfg = {}
+        state["automod"] = cfg
+    langs = cfg.get("languages")
+    if not isinstance(langs, list):
+        langs = list(AUTOMOD_LANGUAGES)
+    langs = [l for l in langs if l in AUTOMOD_LANGUAGES]
+    if not langs:
+        langs = list(AUTOMOD_LANGUAGES)
+    cfg["languages"] = langs
+    allow = cfg.get("allowlist")
+    if not isinstance(allow, list):
+        allow = []
+    seen = []
+    for word in allow:
+        word = str(word).strip().lower()
+        if word and word not in seen:
+            seen.append(word)
+    cfg["allowlist"] = seen[:AUTOMOD_KEYWORD_LIMIT]
+    if "rule_id" not in cfg:
+        cfg["rule_id"] = None
+    return cfg
+
+
+def automod_keywords(cfg: dict) -> list:
+    """Combined keyword list for the enabled languages, de-duplicated,
+    capped at Discord's per-rule limit."""
+    seen = []
+    for lang in automod_state({"automod": cfg})["languages"]:
+        for word in AUTOMOD_LANGUAGES[lang][1]:
+            if word not in seen:
+                seen.append(word)
+    return seen[:AUTOMOD_KEYWORD_LIMIT]
+
+
+def automod_language_key(name) -> str | None:
+    """Match a language by key ('ar'), label ('Arabic') or either case."""
+    if not name:
+        return None
+    key = str(name).strip().lower()
+    if key in AUTOMOD_LANGUAGES:
+        return key
+    for lang, (label, _words) in AUTOMOD_LANGUAGES.items():
+        if key == label.lower():
+            return lang
+    return None
+
+
+def automod_add_language(cfg: dict, name) -> tuple:
+    """Enable one language. Returns (ok, message)."""
+    key = automod_language_key(name)
+    if key is None:
+        return False, (f"Unknown language — pick one of: "
+                       + ", ".join(label for label, _w in AUTOMOD_LANGUAGES.values()) + ".")
+    langs = automod_state({"automod": cfg})["languages"]
+    if key in langs:
+        return False, f"{AUTOMOD_LANGUAGES[key][0]} is already on."
+    langs.append(key)
+    cfg["languages"] = langs
+    return True, f"{AUTOMOD_LANGUAGES[key][0]} is on now."
+
+
+def automod_remove_language(cfg: dict, name) -> tuple:
+    """Disable one language. The last one can't go — Discord needs at
+    least one keyword in the rule. Returns (ok, message)."""
+    key = automod_language_key(name)
+    if key is None:
+        return False, (f"Unknown language — pick one of: "
+                       + ", ".join(label for label, _w in AUTOMOD_LANGUAGES.values()) + ".")
+    langs = automod_state({"automod": cfg})["languages"]
+    if key not in langs:
+        return False, f"{AUTOMOD_LANGUAGES[key][0]} is already off."
+    if len(langs) == 1:
+        return False, "Can't turn off the last language — the rule needs at least one."
+    langs.remove(key)
+    cfg["languages"] = langs
+    return True, f"{AUTOMOD_LANGUAGES[key][0]} is off now."
+
+
+def automod_allow_add(cfg: dict, word) -> tuple:
+    """Allow one word past the filter. Returns (ok, message)."""
+    word = (word or "").strip().lower()
+    if not word:
+        return False, "Give me a word to allow — `/filter allow <word>`."
+    if len(word) > AUTOMOD_WORD_MAX_LEN:
+        return False, f"Too long — Discord allows {AUTOMOD_WORD_MAX_LEN} characters per keyword."
+    allow = automod_state({"automod": cfg})["allowlist"]
+    if word in allow:
+        return False, f"`{word}` is already allowed."
+    allow.append(word)
+    cfg["allowlist"] = allow
+    return True, f"`{word}` is allowed now — it won't trigger the filter."
+
+
+def automod_allow_remove(cfg: dict, word) -> tuple:
+    """Stop allowing one word. Returns (ok, message)."""
+    word = (word or "").strip().lower()
+    if not word:
+        return False, "Give me a word to remove — `/filter allow remove <word>`."
+    allow = automod_state({"automod": cfg})["allowlist"]
+    if word not in allow:
+        return False, f"`{word}` isn't on the allowlist."
+    allow.remove(word)
+    cfg["allowlist"] = allow
+    return True, f"`{word}` is no longer allowed."
+
+
+def automod_trigger(cfg: dict) -> discord.AutoModTrigger:
+    """The AutoMod trigger for the current languages + allowlist."""
+    return discord.AutoModTrigger(
+        type=discord.AutoModRuleTriggerType.keyword,
+        keyword_filter=automod_keywords(cfg),
+        allow_list=list(automod_state({"automod": cfg})["allowlist"]))
+
+
+def automod_actions() -> list:
+    """One action: block the message. Nothing else."""
+    return [discord.AutoModRuleAction(
+        type=discord.AutoModRuleActionType.block_message)]
+
+
+def find_automod_rule(rules) -> object | None:
+    """The 🪄 Filter rule in a fetched rule list, or None."""
+    for rule in rules or []:
+        if getattr(rule, "name", None) == AUTOMOD_RULE_NAME:
+            return rule
+    return None
+
+
+def automod_status_lines(guild, state) -> list:
+    """Short status lines for /automod status (slash + prefix)."""
+    cfg = automod_state(state)
+    lines = []
+    if cfg.get("rule_id"):
+        lines.append(f"Rule: {AUTOMOD_RULE_NAME} — on, action: block message")
+    else:
+        lines.append(f"Rule: not set up — run `/automod setup`")
+    labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
+    lines.append(f"Languages on ({len(labels)}/12): " + ", ".join(labels))
+    lines.append(f"Keywords: {len(automod_keywords(cfg))} across those languages")
+    allow = cfg["allowlist"]
+    lines.append("Allowed words: " + (", ".join(f"`{w}`" for w in allow)
+                                      if allow else "none"))
+    return lines
+
+
 def default_state() -> dict:
     return {
         "icons": [],            # [{"name": str, "file": str}]
@@ -1369,6 +1592,13 @@ def default_state() -> dict:
         "network_name": None,        # custom name, or None = auto ("A × B")
         "network_invite_on": True,   # /network invite on/off (default on) — welcome DMs include the partner invite line
         "network_message": None,     # custom network message, or None = default ("Join our partner server {partner} here: {invite}")
+        # AutoMod ("🪄 Filter" rule, Block Message): all 12 languages on
+        # by default, allowlist empty, no rule created yet.
+        "automod": {
+            "rule_id": None,                      # Discord rule ID, or None = not set up
+            "languages": list(AUTOMOD_LANGUAGES),  # enabled language keys
+            "allowlist": [],                      # words that never trigger the filter
+        },
         "announce_channel_id": None,  # where network posts go, or None
         # Custom join DMs
         "welcome_dm_enabled": False,  # default OFF — opt in with /welcome dm enable
@@ -2115,7 +2345,7 @@ async def icon_logchannel(interaction: discord.Interaction, channel: discord.Tex
 
 def build_help_embed(user):
     """One short cheat-sheet, used by both `/icon help` and `,help`.
-    Five fields — icons first, everything else merged down."""
+    Six fields — icons first, everything else merged down."""
     return rnk_info(
         "🪄 — how to use it",
         "Rotates your server icon, links two servers, and DMs new members. "
@@ -2136,7 +2366,9 @@ def build_help_embed(user):
                 ("Mass DMs", "`/dmall <message>` or `/dmrole @role <message>`\n"
                  "Confirm first — the other owner approves in DM (Elijah bypasses)", False),
                 ("Logs", "`/logwebhook status` — logs go through 🪄's own webhook\n"
-                 "Set a log channel with `/icon logchannel #channel`", False)])
+                 "Set a log channel with `/icon logchannel #channel`", False),
+                ("AutoMod", "`/automod setup` — one 🪄 Filter rule, 12 languages\n"
+                 "`/filter allow <word>` — let a word past the filter", False)])
 
 
 @icon.command(name="help", description="How to use 🪄")
@@ -5955,6 +6187,328 @@ async def logwebhook_refresh_prefix(ctx: commands.Context):
             user=ctx.author))
     else:
         await _prefix_reply(ctx, embed=rnk_error("Refresh failed", "I couldn't post in the log channel.", user=ctx.author))
+
+
+async def sync_automod_rule(guild, state) -> tuple:
+    """Create the 🪄 Filter rule, or update it in place if it already
+    exists (never a duplicate). Returns (ok, message). Needs Manage
+    Server on the bot — checked first, plain error if it's missing."""
+    cfg = automod_state(state)
+    keywords = automod_keywords(cfg)
+    if not keywords:
+        return False, "Turn on at least one language first — `/automod language add <language>`."
+    me = getattr(guild, "me", None)
+    perms = getattr(me, "guild_permissions", None)
+    if perms is not None and not getattr(perms, "manage_guild", False):
+        return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
+    trigger = automod_trigger(cfg)
+    actions = automod_actions()
+    try:
+        rules = await guild.fetch_automod_rules()
+    except discord.Forbidden:
+        return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
+    except discord.DiscordException as e:
+        return False, f"Couldn't read the server's AutoMod rules ({e}). Try again."
+    rule = find_automod_rule(rules)
+    try:
+        if rule is not None:
+            await rule.edit(name=AUTOMOD_RULE_NAME, trigger=trigger,
+                            actions=actions, enabled=True, reason="🪄 Filter sync")
+            cfg["rule_id"] = int(rule.id)
+            verb = "updated"
+        else:
+            new_rule = await guild.create_automod_rule(
+                name=AUTOMOD_RULE_NAME,
+                event_type=discord.AutoModRuleEventType.message_send,
+                trigger=trigger, actions=actions, enabled=True,
+                reason="🪄 Filter setup")
+            cfg["rule_id"] = int(new_rule.id)
+            verb = "created"
+    except discord.Forbidden:
+        return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
+    except discord.HTTPException as e:
+        return False, (f"Discord refused the AutoMod rule ({e}). The server may already "
+                       "have the max number of AutoMod rules — delete an unused one in "
+                       "Server Settings > Safety > AutoMod and try again.")
+    save_state(guild.id, state)
+    return True, (f"AutoMod rule {verb} — {len(keywords)} keywords across "
+                  f"{len(cfg['languages'])} languages, action: block message.")
+
+
+async def delete_automod_rule(guild, state) -> tuple:
+    """Delete the 🪄 Filter rule. Languages + allowlist are kept, so
+    /automod setup brings it straight back. Returns (ok, message)."""
+    cfg = automod_state(state)
+    try:
+        rules = await guild.fetch_automod_rules()
+    except discord.DiscordException:
+        return False, "Couldn't read the server's AutoMod rules. Try again."
+    rule = None
+    rid = cfg.get("rule_id")
+    if rid:
+        rule = next((r for r in rules if int(getattr(r, "id", -1)) == int(rid)), None)
+    if rule is None:
+        rule = find_automod_rule(rules)
+    if rule is None:
+        cfg["rule_id"] = None
+        save_state(guild.id, state)
+        return False, "No 🪄 Filter rule to delete — AutoMod isn't set up in this server."
+    try:
+        await rule.delete(reason="🪄 Filter removed")
+    except discord.Forbidden:
+        return False, "Give 🪄 the **Manage Server** permission first."
+    except discord.DiscordException as e:
+        return False, f"Couldn't delete the rule ({e})."
+    cfg["rule_id"] = None
+    save_state(guild.id, state)
+    return True, "🪄 Filter rule deleted — AutoMod is off. Your languages and allowlist are kept."
+
+
+async def _automod_resync_after_change(guild, state) -> str:
+    """After a language/allowlist change: if the rule exists, push the
+    change to Discord now. Returns text to append to the reply."""
+    cfg = automod_state(state)
+    if not cfg.get("rule_id"):
+        return " — run `/automod setup` to turn the filter on."
+    ok, msg = await sync_automod_rule(guild, state)
+    return " — rule updated." if ok else f" — couldn't update the rule: {msg}"
+
+
+# ---------------------------------------------------------- /automod ------
+
+automod_group = app_commands.Group(
+    name="automod", description="Discord AutoMod setup — 🪄 creates one filter rule")
+
+
+@automod_group.command(name="setup", description="Create (or update) the 🪄 Filter AutoMod rule")
+@_slash_dm_admin()
+async def automod_setup_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    ok, msg = await sync_automod_rule(interaction.guild, state)
+    embed = (rnk_success("AutoMod on", msg, user=interaction.user) if ok
+             else rnk_error("AutoMod setup failed", msg, user=interaction.user))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@automod_group.command(name="status", description="Show the AutoMod rule, languages and allowlist")
+@_slash_dm_admin()
+async def automod_status_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    await interaction.response.send_message(embed=rnk_status(
+        "AutoMod", "\n".join(automod_status_lines(interaction.guild, state)),
+        user=interaction.user), ephemeral=True)
+
+
+@automod_group.command(name="disable", description="Delete the 🪄 Filter AutoMod rule")
+@_slash_dm_admin()
+async def automod_disable_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    ok, msg = await delete_automod_rule(interaction.guild, state)
+    embed = (rnk_success("AutoMod off", msg, user=interaction.user) if ok
+             else rnk_error("AutoMod disable failed", msg, user=interaction.user))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@automod_group.command(name="languages", description="Show which filter languages are on")
+@_slash_dm_admin()
+async def automod_languages_slash(interaction: discord.Interaction):
+    state = load_state(interaction.guild_id)
+    cfg = automod_state(state)
+    on = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
+    off = [label for key, (label, _w) in AUTOMOD_LANGUAGES.items()
+           if key not in cfg["languages"]]
+    desc = "On: " + ", ".join(on)
+    if off:
+        desc += "\nOff: " + ", ".join(off)
+    await interaction.response.send_message(embed=rnk_status(
+        "Filter languages", desc, user=interaction.user), ephemeral=True)
+
+
+@automod_group.command(name="language", description="Turn one filter language on or off")
+@app_commands.describe(action="add or remove a language",
+                        language="Which language")
+@app_commands.choices(
+    action=[app_commands.Choice(name="add", value="add"),
+            app_commands.Choice(name="remove", value="remove")],
+    language=[app_commands.Choice(name=label, value=key)
+              for key, (label, _w) in AUTOMOD_LANGUAGES.items()])
+@_slash_dm_admin()
+async def automod_language_slash(interaction: discord.Interaction, action: str, language: str):
+    state = load_state(interaction.guild_id)
+    cfg = automod_state(state)
+    if action == "add":
+        ok, msg = automod_add_language(cfg, language)
+    else:
+        ok, msg = automod_remove_language(cfg, language)
+    if not ok:
+        await interaction.response.send_message(embed=rnk_error(
+            "Language not changed", msg, user=interaction.user), ephemeral=True)
+        return
+    save_state(interaction.guild_id, state)
+    msg += await _automod_resync_after_change(interaction.guild, state)
+    await interaction.response.send_message(embed=rnk_success(
+        "Language updated", msg, user=interaction.user), ephemeral=True)
+
+
+tree.add_command(automod_group)
+
+
+@client.group(name="automod", invoke_without_command=True)
+async def automod_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "automod",
+        "Usage: `,automod setup` • `,automod status` • `,automod disable` • "
+        "`,automod languages` • `,automod language add|remove <language>`",
+        user=ctx.author))
+
+
+@automod_prefix.command(name="setup")
+@_prefix_dm_admin()
+async def automod_setup_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    ok, msg = await sync_automod_rule(ctx.guild, state)
+    embed = (rnk_success("AutoMod on", msg, user=ctx.author) if ok
+             else rnk_error("AutoMod setup failed", msg, user=ctx.author))
+    await _prefix_reply(ctx, embed=embed)
+
+
+@automod_prefix.command(name="status")
+@_prefix_dm_admin()
+async def automod_status_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    await _prefix_reply(ctx, embed=rnk_status(
+        "AutoMod", "\n".join(automod_status_lines(ctx.guild, state)),
+        user=ctx.author))
+
+
+@automod_prefix.command(name="disable")
+@_prefix_dm_admin()
+async def automod_disable_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    ok, msg = await delete_automod_rule(ctx.guild, state)
+    embed = (rnk_success("AutoMod off", msg, user=ctx.author) if ok
+             else rnk_error("AutoMod disable failed", msg, user=ctx.author))
+    await _prefix_reply(ctx, embed=embed)
+
+
+@automod_prefix.command(name="languages")
+@_prefix_dm_admin()
+async def automod_languages_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = automod_state(state)
+    on = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
+    off = [label for key, (label, _w) in AUTOMOD_LANGUAGES.items()
+           if key not in cfg["languages"]]
+    desc = "On: " + ", ".join(on)
+    if off:
+        desc += "\nOff: " + ", ".join(off)
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Filter languages", desc, user=ctx.author))
+
+
+@automod_prefix.command(name="language")
+@_prefix_dm_admin()
+async def automod_language_prefix(ctx: commands.Context, action: str = None, *, language: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = automod_state(state)
+    if action is None or action.lower() not in ("add", "remove") or not language.strip():
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,automod language add|remove <language>` — e.g. `,automod language remove French`.",
+            user=ctx.author))
+        return
+    if action.lower() == "add":
+        ok, msg = automod_add_language(cfg, language)
+    else:
+        ok, msg = automod_remove_language(cfg, language)
+    if not ok:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Language not changed", msg, user=ctx.author))
+        return
+    save_state(ctx.guild.id, state)
+    msg += await _automod_resync_after_change(ctx.guild, state)
+    await _prefix_reply(ctx, embed=rnk_success("Language updated", msg, user=ctx.author))
+
+
+# ----------------------------------------------------------- /filter ------
+
+filter_group = app_commands.Group(
+    name="filter", description="Allow certain words past the AutoMod filter")
+
+
+@filter_group.command(name="allow", description="Allow a word past the filter, remove it, or list allowed words")
+@app_commands.describe(action="add, remove or list",
+                        word="Word to allow (not needed for list)")
+@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
+                              app_commands.Choice(name="remove", value="remove"),
+                              app_commands.Choice(name="list", value="list")])
+@_slash_dm_admin()
+async def filter_allow_slash(interaction: discord.Interaction, action: str = "add", word: str = None):
+    state = load_state(interaction.guild_id)
+    cfg = automod_state(state)
+    if action == "list":
+        allow = cfg["allowlist"]
+        await interaction.response.send_message(embed=rnk_status(
+            "Allowed words",
+            ", ".join(f"`{w}`" for w in allow) if allow else "None — nothing is allowed past the filter.",
+            user=interaction.user), ephemeral=True)
+        return
+    if action == "remove":
+        ok, msg = automod_allow_remove(cfg, word)
+    else:
+        ok, msg = automod_allow_add(cfg, word)
+    if not ok:
+        await interaction.response.send_message(embed=rnk_error(
+            "Allowlist not changed", msg, user=interaction.user), ephemeral=True)
+        return
+    save_state(interaction.guild_id, state)
+    msg += await _automod_resync_after_change(interaction.guild, state)
+    await interaction.response.send_message(embed=rnk_success(
+        "Allowlist updated", msg, user=interaction.user), ephemeral=True)
+
+
+tree.add_command(filter_group)
+
+
+@client.group(name="filter", invoke_without_command=True)
+async def filter_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "filter",
+        "Usage: `,filter allow <word>` • `,filter allow remove <word>` • `,filter allow list`",
+        user=ctx.author))
+
+
+@filter_prefix.command(name="allow")
+@_prefix_dm_admin()
+async def filter_allow_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = automod_state(state)
+    parts = text.strip().split(None, 1)
+    if not parts:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,filter allow <word>` • `,filter allow remove <word>` • `,filter allow list`",
+            user=ctx.author))
+        return
+    first = parts[0].lower()
+    if first == "list":
+        allow = cfg["allowlist"]
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Allowed words",
+            ", ".join(f"`{w}`" for w in allow) if allow else "None — nothing is allowed past the filter.",
+            user=ctx.author))
+        return
+    if first == "remove":
+        ok, msg = automod_allow_remove(cfg, parts[1] if len(parts) > 1 else "")
+    elif first == "add":
+        ok, msg = automod_allow_add(cfg, parts[1] if len(parts) > 1 else "")
+    else:
+        ok, msg = automod_allow_add(cfg, text)
+    if not ok:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Allowlist not changed", msg, user=ctx.author))
+        return
+    save_state(ctx.guild.id, state)
+    msg += await _automod_resync_after_change(ctx.guild, state)
+    await _prefix_reply(ctx, embed=rnk_success("Allowlist updated", msg, user=ctx.author))
 
 
 # ------------------------------------------------- mass DM / broadcast ----

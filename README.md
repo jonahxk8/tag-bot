@@ -195,6 +195,19 @@ When someone joins, 🪄 pings them in a channel. **It's OFF by default.** This 
 - If a channel was deleted or 🪄 can't send there, nothing crashes — it logs "Autoping failed" via the log channel/webhook and still pings the other channel, so you can pick a new one.
 - All commands work with the `,` prefix too (`,autoping set #welcome`, `,autoping channels list`), bot owner + server owner only.
 
+## AutoMod (Discord AutoMod rules)
+
+🪄 creates **one** Discord AutoMod custom-keyword rule, **"🪄 Filter"**, action **Block Message** — Discord does the blocking, 🪄 only manages the rule. Needs **Manage Server** on the bot (setup says so plainly if it's missing). Run `/automod setup` once per server.
+
+- `/automod setup` — creates the rule, or updates it in place if it already exists (never a duplicate).
+- `/automod status` — rule on/off, languages on, keyword count, allowed words.
+- `/automod disable` — deletes the rule (languages + allowlist are kept, so setup brings it straight back).
+- `/automod languages` — which of the 12 languages are on.
+- `/automod language add|remove <language>` — toggle one language; the rule updates itself if it's already set up.
+- Languages: English, Arabic, Spanish, Portuguese, French, German, Turkish, Russian, Hindi, Indonesian, Japanese, Korean — **all 12 on by default**, ~14 common slur/profanity/harassment terms each, 151 keywords total (Discord allows up to 1000 per rule, 60 characters per keyword).
+- `/filter allow <word>` — let a word past the filter (goes in the rule's allowed keywords). `/filter allow remove <word>` takes it off, `/filter allow list` shows them. Changes update the rule right away if it's set up.
+- All commands work with the `,` prefix too (`,automod setup`, `,filter allow <word>`), bot owner + server owner only.
+
 ## Role-gated welcome DMs — 3-minute admin guide
 
 **The idea:** a new member only gets a welcome DM when they pick (gain) one of your chosen roles. Until then they sit in a pending queue (default **72 hours**, then the entry expires).
@@ -345,9 +358,11 @@ Only IDs, role IDs and timestamps are stored — never DM message content beyond
 | `/dmall <message> [role] [batch_size] [delay_seconds]` | Mass-DM broadcast (confirm first, then the other owner approves it in DM) | Bot owner + server owner |
 | `/dmrole @role <message> [batch_size] [delay_seconds]` | DM everyone with one role (same confirm + approval as `/dmall`) | Bot owner + server owner |
 | `/dmallstatus` / `/dmallcancel` / `/dmallresume` | Broadcast controls (work for `/dmrole` too) | Bot owner + server owner |
+| `/automod setup` / `status` / `disable` / `languages` / `language add\|remove <language>` | Discord AutoMod — one 🪄 Filter rule, 12 languages, block message | Bot owner + server owner |
+| `/filter allow <word>` / `allow remove <word>` / `allow list` | Allow certain words past the AutoMod filter | Bot owner + server owner |
 | `/logwebhook status` / `test` / `refresh` | Webhook logging — 🪄 makes its own webhook in the log channel, like Bleed (no URL to paste) | Bot owner + server owner |
 
-Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …). `,` replies are private — DM'd to you, trigger message deleted; slash replies are ephemeral. The help embed (`/icon help` / `,help`) is now 5 short fields: Icons, Network, Welcome DMs, Mass DMs, Logs.
+Every command above also works with the `,` prefix (`,dmsetup`, `,dmroles add @role`, `,dmall <message>`, `,dmall status`, …). `,` replies are private — DM'd to you, trigger message deleted; slash replies are ephemeral. The help embed (`/icon help` / `,help`) is now 6 short fields: Icons, Network, Welcome DMs, Mass DMs, Logs, AutoMod.
 
 ## Notes
 
@@ -374,6 +389,7 @@ Manual (live, needs a test server + the bot invited):
 11. **Embeds** — every embed (success, error, warning, announce, DM) shows the invisible `#2B2D31` bar on dark mode.
 12. **Two-person approval** — server owner starts it: `/dmall` → confirm → Elijah gets a DM → Approve → members get it; Deny (or no answer in 10 min) → nothing sends. Same test for `/network announce` with `@everyone` in it. Elijah starting it bypasses approval entirely — confirm alone sends it, and the log notes the bypass. If Elijah owns the server, the confirm step alone sends it. Close the other approver's DMs → the action is cancelled with a clear message.
 13. **Log webhook** — set a log channel with `/icon logchannel #icon-log` → run any command (e.g. `/icon status` won't log, but `/icon start` will) → the log lands in the channel via a webhook named `🪄` (check the message's webhook author, not a plain bot message). Delete that webhook in Discord → run another logging command → 🪄 recreates it on the next log. Remove 🪄's Manage Webhooks permission in the channel → logs keep posting as plain messages, plus one "needs Manage Webhooks" warning. `/logwebhook status` shows active / not active, `/logwebhook test` sends one test log, `/logwebhook refresh` makes a fresh webhook. No webhook URL or token appears in any reply or log.
+15. **AutoMod** — `/automod setup` → a "🪄 Filter" rule appears in Server Settings > Safety > AutoMod (Block Message, 12 languages, 151 keywords) → post a listed word → message is blocked. `/filter allow <word>` → that word posts fine. `/automod language remove French` → the rule updates without a duplicate. `/automod disable` → the rule is gone.
 14. **Autoping** — `/autoping set #welcome` → a new member joins → they get pinged in #welcome with a plain text "{user} welcome to {server}!" (no embed), which auto-deletes after 10 seconds. `/autoping set #gws` adds a second channel (max 2) — `set` never replaces the first. Turn it off with `/autoping disable` → joins stop pinging. Delete the #welcome channel → the other channel still gets pinged, and "Autoping failed" shows in the log channel. `/autoping status` shows on/off, both channels, and message; a bot joining is never pinged. `/autoping panel` posts the setup panel (channel dropdown adds a channel, remove dropdown drops one — removing the last turns autoping off, message, on/off, Test — only the bot owner + server owner can press it) → Test pings you in both autoping channels (plain text, deletes after 10s). `/autoping simulate @user` pings that member exactly as if they'd just joined, without queueing a welcome DM; it works as a preview even when autoping is off.
 
 ## Run the tests
