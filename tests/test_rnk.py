@@ -3498,12 +3498,15 @@ def test_waiting_welcome_dm_expires_after_72h_on_role_gain(tmp_path, monkeypatch
 
 def test_resume_sends_to_member_who_already_has_a_role(tmp_path, monkeypatch):
     import asyncio
+    from datetime import datetime, timedelta, timezone
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
     member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone"), _FakeRole(10, "Verified")])
     guild = _fake_wait_guild(member)
     member.guild = guild
     state = _state_wait_on()
-    state["welcome_dm_pending"] = {"5": {"at": "2026-12-06T00:00:00+00:00", "joined_at": None}}
+    # Relative timestamp — the old hardcoded 2026-12-06 date aged past
+    # the 72h expiry once the calendar moved on, failing the test.
+    state["welcome_dm_pending"] = {"5": {"at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), "joined_at": None}}
     bot.save_state(111, state)
     asyncio.run(bot._resume_pending_for_guild(guild))
     assert len(member.sent) == 1
@@ -3512,12 +3515,13 @@ def test_resume_sends_to_member_who_already_has_a_role(tmp_path, monkeypatch):
 
 def test_resume_keeps_pending_for_member_with_no_role(tmp_path, monkeypatch):
     import asyncio
+    from datetime import datetime, timedelta, timezone
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
     member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone")])
     guild = _fake_wait_guild(member)
     member.guild = guild
     state = _state_wait_on()
-    state["welcome_dm_pending"] = {"5": {"at": "2026-12-06T00:00:00+00:00", "joined_at": None}}
+    state["welcome_dm_pending"] = {"5": {"at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(), "joined_at": None}}
     bot.save_state(111, state)
     asyncio.run(bot._resume_pending_for_guild(guild))
     assert member.sent == []
@@ -3762,203 +3766,186 @@ def test_visibility_payload_and_runtime_check_agree_on_who_is_denied():
     assert bot.is_authorized(_fake_user(111), _fake_guild(111)) is True
 
 
-# ------------------------------------------------------------ forceinvite ---
-# Elijah-only: /forceinvite <server ID> (slash + ,forceinvite) makes a
-# fresh single-use, never-expiring invite to a server the bot is in
-# and DMs the link to Elijah only. The server owner is totally
-# ignored — no DM, no reply, no log entry, message left alone.
+# ============================================ network settings ==============
+# /network invite on|off, /network message <text>, /network setup.
+# Simple by design: one toggle, one message field, one panel.
 
-class _FakeInvitePerms:
-    def __init__(self, can=True):
-        self.create_instant_invite = can
-
-
-class _FakeInviteChannel:
-    def __init__(self, name="general", can=True, fail_first=False):
-        self.name = name
-        self._can = can
-        self.fail_first = fail_first
-        self.calls = []
-
-    def permissions_for(self, member):
-        return _FakeInvitePerms(self._can)
-
-    async def create_invite(self, **kwargs):
-        self.calls.append(kwargs)
-        if self.fail_first and len(self.calls) == 1:
-            import discord
-            raise discord.DiscordException("refused")
-        import types
-        return types.SimpleNamespace(url="https://discord.gg/abc123")
+def test_network_invite_default_on():
+    state = bot.default_state()
+    assert state["network_invite_on"] is True
+    assert bot.network_invite_enabled(state) is True
 
 
-def _fake_invite_guild(owner_id=111, system_can=True, first_can=True):
+def test_network_invite_off_disables_it():
+    state = bot.default_state()
+    state["network_invite_on"] = False
+    assert bot.network_invite_enabled(state) is False
+
+
+def test_network_invite_missing_key_defaults_on():
+    # Old state files lack the key — they keep the old behaviour.
+    assert bot.network_invite_enabled({}) is True
+    assert bot.network_invite_enabled({"network_invite_on": None}) is False
+
+
+def test_render_network_message_default():
+    state = bot.default_state()
+    line = bot.render_network_message(state, "/room", "Fugazi", "<@5>",
+                                      "https://discord.gg/room")
+    assert line == "Join our partner server /room here: https://discord.gg/room"
+
+
+def test_render_network_message_custom_placeholders():
+    state = bot.default_state()
+    state["network_message"] = "Come hang in {partner} too, {user} — {invite}"
+    line = bot.render_network_message(state, "/room", "Fugazi", "<@5>",
+                                      "https://discord.gg/room")
+    assert line == "Come hang in /room too, <@5> — https://discord.gg/room"
+
+
+def test_render_network_message_server_placeholder():
+    state = bot.default_state()
+    state["network_message"] = "You joined {server} — {partner} is our sister server: {invite}"
+    line = bot.render_network_message(state, "/room", "Fugazi", "<@5>",
+                                      "https://discord.gg/room")
+    assert line == "You joined Fugazi — /room is our sister server: https://discord.gg/room"
+
+
+def test_render_network_message_none_when_off_or_unlinked():
+    state = bot.default_state()
+    assert bot.render_network_message(state, None, "Fugazi", "<@5>",
+                                      "https://discord.gg/room") is None
+    assert bot.render_network_message(state, "/room", "Fugazi", "<@5>",
+                                      None) is None
+    state["network_invite_on"] = False
+    assert bot.render_network_message(state, "/room", "Fugazi", "<@5>",
+                                      "https://discord.gg/room") is None
+
+
+def test_welcome_network_name_footer_falls_back_when_invite_off():
+    state = bot.default_state()
+    state["partner_id"] = 222
+    state["partner_name"] = "/room"
+    assert bot._welcome_network_name(state, "Fugazi") == "Fugazi × /room"
+    state["network_invite_on"] = False
+    assert bot._welcome_network_name(state, "Fugazi") == "Fugazi"
+    state["network_name"] = "My Net"
+    assert bot._welcome_network_name(state, "Fugazi") == "My Net"
+
+
+def test_network_setup_lines_show_state():
+    guild = _fake_guild(111)
+    state = bot.default_state()
+    state["partner_id"] = 222
+    state["partner_name"] = "/room"
+    joined = "\n".join(bot.network_setup_lines(guild, state))
+    assert "Partner: **/room**" in joined
+    assert "Partner invite: **on**" in joined
+    assert "Network message: default" in joined
+    state["network_invite_on"] = False
+    state["network_message"] = "Come hang in {partner}: {invite}"
+    joined = "\n".join(bot.network_setup_lines(guild, state))
+    assert "Partner invite: **off**" in joined
+    assert "Come hang in {partner}: {invite}" in joined
+
+
+def test_network_setup_embed_shows_current_state():
+    guild = _fake_guild(111)
+    state = bot.default_state()
+    state["partner_id"] = 222
+    state["partner_name"] = "/room"
+    embed = bot.build_network_setup_embed(guild, state)
+    assert "Partner: **/room**" in embed.description
+    assert "Partner invite: **on**" in embed.description
+
+
+def _legacy_dm_state(**kw):
+    state = bot.default_state()
+    state["welcome_dm_enabled"] = True
+    state["partner_id"] = 222
+    state["partner_name"] = "/room"
+    state.update(kw)
+    return state
+
+
+def _patch_partner(monkeypatch):
     import types
-    system = _FakeInviteChannel("system", can=system_can)
-    general = _FakeInviteChannel("general", can=first_can)
-    return types.SimpleNamespace(
-        id=999, owner_id=owner_id, name="Fugazi",
-        me=types.SimpleNamespace(id=123),
-        system_channel=system, text_channels=[system, general])
+    monkeypatch.setattr(bot, "_partner_guild",
+                        lambda state: types.SimpleNamespace(name="/room"))
+
+    async def fake_invite(guild):
+        return "https://discord.gg/room"
+
+    monkeypatch.setattr(bot, "_make_partner_invite", fake_invite)
 
 
-def test_is_bot_owner_only_elijah():
-    assert bot.is_bot_owner(_fake_user(OWNER)) is True
-    assert bot.is_bot_owner(_fake_user(111)) is False  # guild owner is NOT the bot owner
-    assert bot.is_bot_owner(_fake_user(555)) is False
-    assert bot.is_bot_owner(None) is False
-
-
-def test_pick_invite_channel_prefers_system_channel():
-    guild = _fake_invite_guild()
-    assert bot._pick_invite_channel(guild) is guild.system_channel
-
-
-def test_pick_invite_channel_falls_back_to_first_usable():
-    guild = _fake_invite_guild(system_can=False, first_can=True)
-    assert bot._pick_invite_channel(guild) is guild.text_channels[1]
-
-
-def test_pick_invite_channel_none_when_no_permission():
-    guild = _fake_invite_guild(system_can=False, first_can=False)
-    assert bot._pick_invite_channel(guild) is None
-
-
-def test_forceinvite_sends_single_use_invite_dm_to_owner_only(tmp_path, monkeypatch):
+def test_legacy_welcome_dm_includes_partner_invite_by_default(tmp_path, monkeypatch):
     import asyncio
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    guild = _fake_invite_guild()
-    calls = _record_send_log(monkeypatch)
-    invoker = _FakeCtxAuthor(OWNER)
-    status, url = asyncio.run(bot._forceinvite_for(
-        invoker, "999", get_guild=lambda gid: guild if gid == 999 else None))
-    assert status == "sent"
-    assert url == "https://discord.gg/abc123"
-    # Single-use, never-expiring invite.
-    assert guild.system_channel.calls == [
-        {"max_age": 0, "max_uses": 1, "unique": True,
-         "reason": "🪄 forceinvite — Elijah only"}]
-    # DM'd to Elijah only, and the URL is in that DM.
-    assert len(invoker.sent) == 1
-    _, kwargs = invoker.sent[0]
-    assert "https://discord.gg/abc123" in kwargs["embed"].description
-    # Logged, but the URL never appears in the log.
-    assert len(calls) == 1
-    for args, kwargs in calls:
-        assert "https://discord.gg" not in str(args) + str(kwargs)
+    _patch_partner(monkeypatch)
+    member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone")])
+    guild = _fake_wait_guild(member)
+    member.guild = guild
+    bot.save_state(111, _legacy_dm_state())
+    asyncio.run(bot._send_legacy_welcome_dm(guild, bot.load_state(111), member))
+    assert len(member.sent) == 1
+    assert "Join our partner server /room here: https://discord.gg/room" in member.sent[0].description
+    assert member.sent[0].footer.text == "🪄 • Fugazi × /room"
 
 
-def test_forceinvite_falls_back_to_24h_invite(tmp_path, monkeypatch):
+def test_legacy_welcome_dm_no_invite_line_or_partner_footer_when_off(tmp_path, monkeypatch):
     import asyncio
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    guild = _fake_invite_guild()
-    guild.system_channel.fail_first = True
-    invoker = _FakeCtxAuthor(OWNER)
-    status, url = asyncio.run(bot._forceinvite_for(
-        invoker, "999", get_guild=lambda gid: guild))
-    assert status == "fallback"
-    assert url == "https://discord.gg/abc123"
-    assert len(guild.system_channel.calls) == 2
-    assert guild.system_channel.calls[0].get("max_age") == 0
-    assert "max_age" not in guild.system_channel.calls[1]
-    _, kwargs = invoker.sent[0]
-    assert "24-hour" in kwargs["embed"].description
+    _patch_partner(monkeypatch)
+    member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone")])
+    guild = _fake_wait_guild(member)
+    member.guild = guild
+    bot.save_state(111, _legacy_dm_state(network_invite_on=False))
+    asyncio.run(bot._send_legacy_welcome_dm(guild, bot.load_state(111), member))
+    assert len(member.sent) == 1
+    # No invite line, and the footer falls back to just the server name.
+    # (The default template's own "Check out {partner} too." is template
+    # text, not the invite line — change it with /welcome dm set.)
+    assert "Join our partner" not in member.sent[0].description
+    assert "discord.gg" not in member.sent[0].description
+    assert member.sent[0].footer.text == "🪄 • Fugazi"
 
 
-def test_forceinvite_bot_not_in_server_errors():
+def test_legacy_welcome_dm_uses_custom_network_message(tmp_path, monkeypatch):
     import asyncio
-    invoker = _FakeCtxAuthor(OWNER)
-    status, detail = asyncio.run(bot._forceinvite_for(
-        invoker, "123", get_guild=lambda gid: None))
-    assert status == "error"
-    assert "not in that server" in detail
-    assert invoker.sent == []
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    _patch_partner(monkeypatch)
+    member = _FakeWaitMember(None, roles=[_FakeRole(111, "@everyone")])
+    guild = _fake_wait_guild(member)
+    member.guild = guild
+    bot.save_state(111, _legacy_dm_state(
+        network_message="Come hang in {partner} too — {invite}"))
+    asyncio.run(bot._send_legacy_welcome_dm(guild, bot.load_state(111), member))
+    assert len(member.sent) == 1
+    assert "Come hang in /room too — https://discord.gg/room" in member.sent[0].description
+    assert "Join our partner server" not in member.sent[0].description
 
 
-def test_forceinvite_bad_server_id_errors():
-    import asyncio
-    invoker = _FakeCtxAuthor(OWNER)
-    status, detail = asyncio.run(bot._forceinvite_for(
-        invoker, "not-a-number", get_guild=lambda gid: None))
-    assert status == "error"
-    assert "server ID" in detail
-    assert invoker.sent == []
+def test_network_commands_registered():
+    network = next((c for c in bot.tree.get_commands() if c.name == "network"), None)
+    assert network is not None
+    assert {"link", "unlink", "status", "name", "channel", "announce",
+            "sharedroles", "invite", "message", "setup"} <= {c.name for c in network.commands}
+    prefix = bot.client.all_commands["network"]
+    assert {"sharedroles", "invite", "message", "setup"} <= {c.name for c in prefix.commands}
 
 
-def test_forceinvite_no_usable_channel_errors():
-    import asyncio
-    guild = _fake_invite_guild(system_can=False, first_can=False)
-    invoker = _FakeCtxAuthor(OWNER)
-    status, detail = asyncio.run(bot._forceinvite_for(
-        invoker, "999", get_guild=lambda gid: guild))
-    assert status == "error"
-    assert "Create Instant Invite" in detail
-    assert invoker.sent == []
-
-
-def test_forceinvite_server_owner_denied_silently_slash(monkeypatch):
-    # The server owner (111) is NOT Elijah: on_app_command_error
-    # stays totally silent for /forceinvite — no reply, no log.
+def test_network_setup_view_owner_only(tmp_path, monkeypatch):
     import asyncio
     import types
-    from discord import app_commands
-    calls = _record_send_log(monkeypatch)
-    it = _fake_interaction(111, 111)
-    it.command = types.SimpleNamespace(name="forceinvite")
-    asyncio.run(bot.on_app_command_error(it, app_commands.CheckFailure("no")))
-    assert it.response.sent == []
-    assert calls == []
-
-
-def test_forceinvite_server_owner_denied_silently_prefix(monkeypatch):
-    # Same for `,forceinvite`: no DM, no reply, no log, and the
-    # trigger message is NOT deleted.
-    import asyncio
-    import types
-    from discord.ext import commands
-    calls = _record_send_log(monkeypatch)
-    author = _FakeCtxAuthor(111)
-    ctx = _FakeCtx(author)
-    ctx.guild = types.SimpleNamespace(id=999, owner_id=111)
-    ctx.invoked_with = "forceinvite"
-    asyncio.run(bot.on_command_error(ctx, commands.CheckFailure("no")))
-    assert calls == []
-    assert ctx.sent == []
-    assert author.sent == []
-    assert ctx.message.deleted is False
-
-
-def test_forceinvite_commands_registered_with_owner_only_checks():
-    import discord
-    from discord import app_commands
-    leaves = {c.qualified_name: c for c in bot.tree.walk_commands()
-              if isinstance(c, app_commands.Command)}
-    assert "forceinvite" in leaves
-    assert leaves["forceinvite"].checks, "slash /forceinvite needs an auth check"
-    prefix_names = [c.name for c in bot.client.commands]
-    assert "forceinvite" in prefix_names
-
-
-def test_forceinvite_permissions_payload_allows_only_elijah():
-    perms = bot.slash_command_permissions_payload(
-        _fake_guild(111), command_name="forceinvite")["permissions"]
-    assert perms == [{"id": 999, "type": 1, "permission": False},
-                     {"id": OWNER, "type": 2, "permission": True}]
-
-
-def test_forceinvite_apply_uses_elijah_only_payload_for_forceinvite():
-    import asyncio
-    http = _FakePermHTTP()
-
-    async def fetch_commands():
-        import types
-        return [types.SimpleNamespace(id=11, name="icon"),
-                types.SimpleNamespace(id=22, name="forceinvite")]
-
-    applied, failed = asyncio.run(bot.apply_slash_command_permissions(
-        _fake_guild(111), http=http, fetch_commands=fetch_commands))
-    assert (applied, failed) == (2, 0)
-    by_id = {cid: payload for _, _, cid, payload in http.calls}
-    assert by_id[11] == bot.slash_command_permissions_payload(_fake_guild(111))
-    assert by_id[22] == bot.slash_command_permissions_payload(
-        _fake_guild(111), command_name="forceinvite")
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    bot.save_state(111, bot.default_state())
+    guild = _fake_guild(111)
+    view = bot.NetworkSetupView(guild)
+    assert [b.label for b in view.children] == ["Invite: on", "Set message", "Link"]
+    owner = types.SimpleNamespace(id=OWNER, name="pretz")
+    stranger = types.SimpleNamespace(id=555, name="rando")
+    assert asyncio.run(view.interaction_check(
+        types.SimpleNamespace(user=owner, guild=guild))) is True
+    assert asyncio.run(view.interaction_check(
+        types.SimpleNamespace(user=stranger, guild=guild))) is False

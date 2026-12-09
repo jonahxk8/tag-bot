@@ -148,14 +148,6 @@ def _rgba_to_gif_frame(frame: Image.Image, reserve_transparency: bool) -> Image.
 NOT_AUTHORIZED_MSG = "Only the bot owner and the server owner can use 🪄."
 
 
-def is_bot_owner(user) -> bool:
-    """True only for Elijah (OWNER_ID) — NOT the server owner, not
-    staff. Used by commands that are Elijah-only, like /forceinvite."""
-    if user is None:
-        return False
-    return int(getattr(user, "id", 0)) == OWNER_ID
-
-
 def is_authorized(user, guild) -> bool:
     """True only for Elijah (OWNER_ID) or the guild's owner.
     guild may be None (DM context) - then only the owner ID passes.
@@ -210,18 +202,15 @@ _SLASH_PERM_TYPE_ROLE = 1
 _SLASH_PERM_TYPE_USER = 2
 
 
-def slash_command_permissions_payload(guild, *, command_name=None) -> dict:
+def slash_command_permissions_payload(guild) -> dict:
     """Guild application-command permissions for one guild: @everyone
     (role id == guild id) denied, Elijah + the guild owner allowed.
     The owner is de-duplicated when Elijah IS the owner, and left out
-    when the guild has no owner_id. Pure function — no Discord calls.
-    Exception: /forceinvite allows Elijah ONLY — the server owner is
-    not allowed to use it, so they are left out of its payload."""
+    when the guild has no owner_id. Pure function — no Discord calls."""
     user_ids = [OWNER_ID]
-    if command_name != "forceinvite":
-        owner = getattr(guild, "owner_id", None)
-        if owner is not None and int(owner) != OWNER_ID:
-            user_ids.append(int(owner))
+    owner = getattr(guild, "owner_id", None)
+    if owner is not None and int(owner) != OWNER_ID:
+        user_ids.append(int(owner))
     permissions = [{"id": int(guild.id), "type": _SLASH_PERM_TYPE_ROLE,
                     "permission": False}]
     for uid in user_ids:
@@ -274,10 +263,7 @@ async def apply_slash_command_permissions(guild, *, http=None, fetch_commands=No
         app_id = client.user.id
     applied = failed = 0
     for cmd in commands:
-        # Per-command payload: /forceinvite allows Elijah only, the
-        # rest allow Elijah + the guild owner.
-        payload = slash_command_permissions_payload(
-            guild, command_name=getattr(cmd, "name", None))
+        payload = slash_command_permissions_payload(guild)
         try:
             await http.edit_application_command_permissions(
                 app_id, guild.id, cmd.id, payload)
@@ -1381,6 +1367,8 @@ def default_state() -> dict:
         # named in DMs / status / announces even before 🪄 joins it.
         "partner_name": None,
         "network_name": None,        # custom name, or None = auto ("A × B")
+        "network_invite_on": True,   # /network invite on/off (default on) — welcome DMs include the partner invite line
+        "network_message": None,     # custom network message, or None = default ("Join our partner server {partner} here: {invite}")
         "announce_channel_id": None,  # where network posts go, or None
         # Custom join DMs
         "welcome_dm_enabled": False,  # default OFF — opt in with /welcome dm enable
@@ -2136,6 +2124,7 @@ def build_help_embed(user):
                  "`/icon interval 15` • `/icon mode random` • `/icon stop` • `/icon status`\n"
                  "Animated GIF icons need Boost Level 1.", False),
                 ("Network", "`/network link <invite link>` links two servers\n"
+                 "`/network setup` — invite toggle, message, link in one panel\n"
                  "`/network announce <message>` posts in both", False),
                 ("Welcome DMs", "`/dmsetup` — pick roles, templates, timeout\n"
                  "`/welcome dm set <message>` then `/welcome dm enable`\n"
@@ -2313,6 +2302,63 @@ def _network_name(state: dict, this_name: str) -> str:
     return network_display_name(state.get("network_name"), this_name, _partner_name(state))
 
 
+DEFAULT_NETWORK_MESSAGE = "Join our partner server {partner} here: {invite}"
+NETWORK_MESSAGE_MAX_CHARS = 500
+
+
+def network_invite_enabled(state: dict) -> bool:
+    """True unless the partner invite was turned off with /network
+    invite off. Old state files lack the key — they default to on,
+    which is the behaviour those servers already had."""
+    return bool((state or {}).get("network_invite_on", True))
+
+
+def render_network_message(state: dict, partner_name, server_name,
+                           user_mention, invite_url):
+    """The partner-invite line appended to welcome DMs. Returns None
+    when the invite is off, nothing is linked, or no invite could be
+    made — the DM just has no partner line then. Placeholders:
+    {partner} {server} {user} {invite}."""
+    if not network_invite_enabled(state) or not partner_name or not invite_url:
+        return None
+    template = (state or {}).get("network_message") or DEFAULT_NETWORK_MESSAGE
+    line = (str(template)
+            .replace("{partner}", partner_name)
+            .replace("{server}", server_name or "")
+            .replace("{user}", str(user_mention or ""))
+            .replace("{invite}", invite_url))
+    return line.strip() or None
+
+
+def _welcome_network_name(state: dict, guild_name: str) -> str:
+    """Footer name for welcome DMs. With the partner invite on, it's
+    the network name (custom, or 'A × B'). With it off, the footer
+    falls back to just the custom network name / server name — no
+    partner mention."""
+    if network_invite_enabled(state):
+        return _network_name(state, guild_name)
+    return (state or {}).get("network_name") or guild_name
+
+
+def network_setup_lines(guild, state: dict) -> list:
+    """3 short status lines for /network status and /network setup:
+    partner, invite on/off, and the network message (or default)."""
+    partner = _partner_display(state) if state.get("partner_id") else None
+    lines = [f"Partner: **{partner}**" if partner
+             else "Partner: not linked — use `/network link` with an invite link or server ID."]
+    if network_invite_enabled(state):
+        lines.append("Partner invite: **on** — welcome DMs include the partner invite line.")
+    else:
+        lines.append("Partner invite: **off** — welcome DMs don't mention the partner.")
+    custom = (state or {}).get("network_message")
+    if custom:
+        shown = custom if len(custom) <= 80 else custom[:77] + "…"
+        lines.append(f"Network message: {shown}")
+    else:
+        lines.append(f"Network message: default — {DEFAULT_NETWORK_MESSAGE}")
+    return lines
+
+
 def _first_sendable_text_channel(guild: discord.Guild):
     """First text channel the bot can send messages in, or None."""
     me = guild.me
@@ -2374,54 +2420,92 @@ async def _make_partner_invite(partner_guild: discord.Guild):
     return None
 
 
-@network.command(name="link", description="Link this server to a partner server")
-@app_commands.describe(target="Invite link to the other server (e.g. https://discord.gg/room) or its server ID")
-@_slash_authorized()
-async def network_link(interaction: discord.Interaction, target: str):
+async def _apply_network_link(guild, user, target):
+    """Link `guild` to a partner (invite link or server ID). Saves the
+    link both ways and logs it. Used by /network link and by the
+    /network setup panel, so both do exactly the same thing.
+    Returns (ok, display_name, in_server): on failure ok is False
+    and display_name is the error text. 🪄 does NOT have to be in the
+    partner server to link it — the link is stored either way."""
     try:
         partner_id, partner_name = await resolve_network_target_info(
-            target, interaction.guild_id)
+            target, guild.id)
     except ValueError as e:
-        await interaction.response.send_message(embed=rnk_error(
-            "Can't link that server", str(e), user=interaction.user), ephemeral=True)
-        return
-    # 🪄 does NOT have to be in the partner server to link it — the
-    # link is stored either way. Announces to that server just can't
-    # post until 🪄 joins it; the link, the partner name in welcome
-    # DMs, and /network status all work right away.
+        return False, str(e), False
     partner_guild = client.get_guild(partner_id)
     if partner_guild is not None:
         partner_name = partner_guild.name
-    state = _state(interaction)
+    state = load_state(guild.id)
     old_partner_id = state.get("partner_id")
     if old_partner_id and old_partner_id != partner_id:
         # Clear the old partner's reciprocal link so it doesn't point here anymore.
         old_state = load_state(old_partner_id)
-        if old_state.get("partner_id") == interaction.guild_id:
+        if old_state.get("partner_id") == guild.id:
             old_state["partner_id"] = None
             old_state["partner_name"] = None
             save_state(old_partner_id, old_state)
     state["partner_id"] = partner_id
     state["partner_name"] = partner_name
-    save_state(interaction.guild_id, state)
+    save_state(guild.id, state)
     # Reciprocal link, so joins in either server mention the partner.
     # Written even when 🪄 isn't in the partner yet, so the link is
     # already in place and just starts working when 🪄 joins it —
     # no re-link needed.
     partner_state = load_state(partner_id)
-    partner_state["partner_id"] = interaction.guild_id
-    partner_state["partner_name"] = interaction.guild.name
+    partner_state["partner_id"] = guild.id
+    partner_state["partner_name"] = guild.name
     save_state(partner_id, partner_state)
     display_name = partner_name or f"server `{partner_id}`"
-    await send_log(interaction.guild, state, "Servers linked",
-                   f"Linked to **{display_name}**.", actor=interaction.user,
+    await send_log(guild, state, "Servers linked",
+                   f"Linked to **{display_name}**.", actor=user,
                    channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
     if partner_guild is not None:
         await send_log(partner_guild, partner_state, "Servers linked",
-                       f"Linked to **{interaction.guild.name}**.", actor=interaction.user,
+                       f"Linked to **{guild.name}**.", actor=user,
                        channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
+    return True, display_name, partner_guild is not None
+
+
+async def _apply_network_unlink(guild, user):
+    """Remove the link, both ways, and log it. Used by /network
+    unlink and by the /network setup panel. Returns (ok, partner
+    display name): ok is False when nothing was linked."""
+    state = load_state(guild.id)
+    partner_id = state.get("partner_id")
+    if not partner_id:
+        return False, None
+    partner_guild = _partner_guild(state)
+    partner_name = _partner_display(state)
+    state["partner_id"] = None
+    state["partner_name"] = None
+    save_state(guild.id, state)
+    partner_state = load_state(partner_id)
+    if partner_state.get("partner_id") == guild.id:
+        partner_state["partner_id"] = None
+        partner_state["partner_name"] = None
+        save_state(partner_id, partner_state)
+    await send_log(guild, state, "Servers unlinked",
+                   f"Unlinked from **{partner_name}**.", actor=user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await send_log(partner_guild, partner_state, "Servers unlinked",
+                   f"Unlinked from **{guild.name}**.", actor=user,
+                   channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
+    return True, partner_name
+
+
+@network.command(name="link", description="Link this server to a partner server")
+@app_commands.describe(target="Invite link to the other server (e.g. https://discord.gg/room) or its server ID")
+@_slash_authorized()
+async def network_link(interaction: discord.Interaction, target: str):
+    ok, display_name, in_server = await _apply_network_link(
+        interaction.guild, interaction.user, target)
+    if not ok:
+        await interaction.response.send_message(embed=rnk_error(
+            "Can't link that server", display_name, user=interaction.user), ephemeral=True)
+        return
+    state = _state(interaction)
     fields = [("Servers", f"`{interaction.guild.name}` ↔ `{display_name}`", False)]
-    if partner_guild is None:
+    if not in_server:
         fields.append(("Not in that server yet",
                        f"I'm not in **{display_name}** yet — invite 🪄 there and network "
                        "announces will start posting there too. No need to re-link: "
@@ -2441,29 +2525,12 @@ async def network_link(interaction: discord.Interaction, target: str):
 @network.command(name="unlink", description="Remove the link to the partner server")
 @_slash_authorized()
 async def network_unlink(interaction: discord.Interaction):
-    state = _state(interaction)
-    partner_id = state.get("partner_id")
-    if not partner_id:
+    ok, partner_name = await _apply_network_unlink(interaction.guild, interaction.user)
+    if not ok:
         await interaction.response.send_message(embed=rnk_error(
             "Not linked", "This server isn't linked to anything.",
             user=interaction.user), ephemeral=True)
         return
-    partner_guild = _partner_guild(state)
-    partner_name = _partner_display(state)
-    state["partner_id"] = None
-    state["partner_name"] = None
-    save_state(interaction.guild_id, state)
-    partner_state = load_state(partner_id)
-    if partner_state.get("partner_id") == interaction.guild_id:
-        partner_state["partner_id"] = None
-        partner_state["partner_name"] = None
-        save_state(partner_id, partner_state)
-    await send_log(interaction.guild, state, "Servers unlinked",
-                   f"Unlinked from **{partner_name}**.", actor=interaction.user,
-                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    await send_log(partner_guild, partner_state, "Servers unlinked",
-                   f"Unlinked from **{interaction.guild.name}**.", actor=interaction.user,
-                   channel_id=_dm_log_channel_id(partner_state) or partner_state.get("log_channel_id"))
     await interaction.response.send_message(embed=rnk_info(
         "Unlinked", f"Unlinked from **{partner_name}**. Join DMs will stop mentioning a partner.",
         user=interaction.user), ephemeral=True)
@@ -2485,11 +2552,15 @@ async def network_status(interaction: discord.Interaction):
     announce_id = state.get("announce_channel_id")
     announce_ch = interaction.guild.get_channel(announce_id) if announce_id else None
     announce_line = announce_ch.mention if announce_ch else "Not set (posts go to the channel you run the command in)"
+    custom_msg = state.get("network_message")
     await interaction.response.send_message(embed=rnk_status(
         _network_name(state, interaction.guild.name), "",
         user=interaction.user,
         fields=[("Network", _network_name(state, interaction.guild.name), True),
                 ("Partner", partner_line, True),
+                ("Partner invite", "on — welcome DMs include the partner invite line." if network_invite_enabled(state)
+                 else "off — welcome DMs don't mention the partner.", True),
+                ("Network message", custom_msg or f"Default: {DEFAULT_NETWORK_MESSAGE}", False),
                 ("Announce channel", announce_line, False)]), ephemeral=True)
 
 
@@ -2547,6 +2618,72 @@ async def network_channel(interaction: discord.Interaction, channel: discord.Tex
             "Announce channel cleared",
             "Network posts will go to the channel you run `/network announce` in.",
             user=interaction.user), ephemeral=True)
+
+
+@network.command(name="invite", description="Turn the partner invite in welcome DMs on or off")
+@app_commands.describe(mode="on = welcome DMs include the partner invite line; off = they don't")
+@app_commands.choices(mode=[app_commands.Choice(name="on", value="on"), app_commands.Choice(name="off", value="off")])
+@_slash_authorized()
+async def network_invite(interaction: discord.Interaction, mode: str):
+    state = _state(interaction)
+    state["network_invite_on"] = (mode == "on")
+    save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Partner invite " + mode,
+                   "Welcome DMs include the partner invite line." if mode == "on"
+                   else "Welcome DMs don't mention the partner.",
+                   actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await interaction.response.send_message(embed=rnk_success(
+        "Partner invite " + mode,
+        "Welcome DMs include the partner invite line." if mode == "on"
+        else "Welcome DMs don't mention the partner. The footer falls back to just the network / server name.",
+        user=interaction.user), ephemeral=True)
+
+
+@network.command(name="message", description='Set the network message in welcome DMs, or "clear" to reset it')
+@app_commands.describe(text='The line under the welcome DM — {partner} {server} {user} {invite}, or "clear"')
+@_slash_authorized()
+async def network_message_cmd(interaction: discord.Interaction, text: str):
+    state = _state(interaction)
+    if text.strip().lower() == "clear":
+        state["network_message"] = None
+        save_state(interaction.guild_id, state)
+        await send_log(interaction.guild, state, "Network message reset",
+                       "Network message is back to the default.", actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+        await interaction.response.send_message(embed=rnk_success(
+            "Network message reset",
+            f"Back to the default: {DEFAULT_NETWORK_MESSAGE}",
+            user=interaction.user), ephemeral=True)
+        return
+    if len(text.strip()) > NETWORK_MESSAGE_MAX_CHARS:
+        await interaction.response.send_message(embed=rnk_error(
+            "Message too long", f"Keep the network message under {NETWORK_MESSAGE_MAX_CHARS} characters.",
+            user=interaction.user), ephemeral=True)
+        return
+    state["network_message"] = text.strip()
+    save_state(interaction.guild_id, state)
+    await send_log(interaction.guild, state, "Network message updated",
+                   f"Network message is now: {state['network_message']}", actor=interaction.user,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await interaction.response.send_message(embed=rnk_success(
+        "Network message updated", state["network_message"],
+        user=interaction.user), ephemeral=True)
+
+
+def build_network_setup_embed(guild, state: dict, user=None):
+    """The /network setup panel: 3 lines, nothing else. Same lines as
+    /network status, so the panel and the status command never drift."""
+    return rnk_status("Network setup", "\n".join(network_setup_lines(guild, state)), user=user)
+
+
+@network.command(name="setup", description="One panel: partner invite, network message, link/unlink")
+@_slash_authorized()
+async def network_setup(interaction: discord.Interaction):
+    state = _state(interaction)
+    await interaction.response.send_message(
+        embed=build_network_setup_embed(interaction.guild, state, user=interaction.user),
+        view=NetworkSetupView(interaction.guild), ephemeral=True)
 
 
 async def _post_announce(guild, state, message: str, here):
@@ -3025,7 +3162,7 @@ async def _send_gated_dm(guild, member, role_id=None, role_name=""):
     icon_url = guild.icon.url if getattr(guild, "icon", None) else None
     embed = build_welcome_dm_embed(guild.name, text, partner_name, icon_url,
                                    role_name=rname, footer=footer,
-                                   network_name=_network_name(state, guild.name))
+                                   network_name=_welcome_network_name(state, guild.name))
     status, detail = await _attempt_dm_send(member, embed)
     if status == "sent":
         record_dm_sent(dm["sent"], member.id, rid)
@@ -3300,13 +3437,15 @@ async def _send_legacy_welcome_dm(guild, state, member) -> str:
             invite_url = await _make_partner_invite(partner_guild)
         except Exception:
             invite_url = None
-        if invite_url:
-            text += f"\nJoin our partner server {partner_name} here: {invite_url}"
+        line = render_network_message(state, partner_name, guild.name,
+                                      member.mention, invite_url)
+        if line:
+            text += f"\n{line}"
     icon_url = guild.icon.url if getattr(guild, "icon", None) else None
     try:
         await member.send(embed=build_welcome_dm_embed(
             guild.name, text, partner_name, icon_url,
-            network_name=_network_name(state, guild.name)))
+            network_name=_welcome_network_name(state, guild.name)))
     except discord.Forbidden:
         log.info("Guild %s: could not DM new member %s (DMs closed)", guild.id, member.id)
         (state.get("welcome_dm_pending") or {}).pop(str(member.id), None)
@@ -3521,24 +3660,6 @@ async def on_message(message: discord.Message):
 # global prefix check enforce this on every command; the per-command
 # checks below are defense in depth.
 
-def _slash_owner_only():
-    """Elijah-only slash gate — NOT the server owner, not staff.
-    Used by /forceinvite. The global interaction check still lets
-    the server owner through to the command, so this check raises
-    CheckFailure for them — on_app_command_error stays silent for
-    /forceinvite (see the special case there)."""
-    async def predicate(interaction: discord.Interaction):
-        return is_bot_owner(interaction.user)
-    return app_commands.check(predicate)
-
-
-def _prefix_owner_only():
-    """Elijah-only prefix gate — same as _slash_owner_only, for `,`."""
-    async def predicate(ctx: commands.Context):
-        return is_bot_owner(ctx.author)
-    return commands.check(predicate)
-
-
 def _slash_dm_admin():
     async def predicate(interaction: discord.Interaction):
         if interaction.guild is None:
@@ -3691,6 +3812,119 @@ class _AuthorizedView(discord.ui.View):
         """Only the bot owner or the server owner may press these buttons/selects.
         Anyone else is totally ignored — no denial reply, no log entry."""
         return is_authorized(interaction.user, self._guild(interaction))
+
+
+class NetworkSetupView(_AuthorizedView):
+    """One simple panel: invite toggle, set message, link/unlink.
+    Only the bot owner or the server owner can press anything
+    (base-class check — anyone else is totally ignored)."""
+    def __init__(self, guild):
+        super().__init__(timeout=None)
+        self.guild = guild
+        state = load_state(guild.id)
+        self._invite_btn = discord.ui.Button(
+            label=f"Invite: {'on' if network_invite_enabled(state) else 'off'}",
+            custom_id="network_setup_invite", style=discord.ButtonStyle.secondary)
+        self._invite_btn.callback = self._on_toggle_invite
+        self.add_item(self._invite_btn)
+        msg_btn = discord.ui.Button(
+            label="Set message", custom_id="network_setup_message",
+            style=discord.ButtonStyle.secondary)
+        msg_btn.callback = self._on_set_message
+        self.add_item(msg_btn)
+        self._link_btn = discord.ui.Button(
+            label="Unlink" if state.get("partner_id") else "Link",
+            custom_id="network_setup_link", style=discord.ButtonStyle.secondary)
+        self._link_btn.callback = self._on_link_unlink
+        self.add_item(self._link_btn)
+
+    def _panel_embed(self, user):
+        return build_network_setup_embed(self.guild, load_state(self.guild.id), user=user)
+
+    async def _refresh(self, interaction: discord.Interaction):
+        state = load_state(self._guild_id(interaction))
+        self._invite_btn.label = f"Invite: {'on' if network_invite_enabled(state) else 'off'}"
+        self._link_btn.label = "Unlink" if state.get("partner_id") else "Link"
+        await interaction.response.edit_message(
+            embed=self._panel_embed(interaction.user), view=self)
+
+    async def _on_toggle_invite(self, interaction: discord.Interaction):
+        gid = self._guild_id(interaction)
+        state = load_state(gid)
+        state["network_invite_on"] = not network_invite_enabled(state)
+        save_state(gid, state)
+        await send_log(self._guild(interaction), state,
+                       "Partner invite " + ("on" if state["network_invite_on"] else "off"),
+                       "Welcome DMs include the partner invite line." if state["network_invite_on"]
+                       else "Welcome DMs don't mention the partner.",
+                       actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+        await self._refresh(interaction)
+
+    async def _on_set_message(self, interaction: discord.Interaction):
+        state = load_state(self._guild_id(interaction))
+
+        async def submit(it, value):
+            st = load_state(it.guild_id)
+            if value.strip().lower() == "clear":
+                st["network_message"] = None
+                save_state(it.guild_id, st)
+                await send_log(it.guild, st, "Network message reset",
+                               "Network message is back to the default.", actor=it.user,
+                               channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
+                await it.response.send_message(embed=rnk_success(
+                    "Network message reset",
+                    f"Back to the default: {DEFAULT_NETWORK_MESSAGE}",
+                    user=it.user), ephemeral=True)
+                return
+            if len(value.strip()) > NETWORK_MESSAGE_MAX_CHARS:
+                await it.response.send_message(embed=rnk_error(
+                    "Message too long", f"Keep the network message under {NETWORK_MESSAGE_MAX_CHARS} characters.",
+                    user=it.user), ephemeral=True)
+                return
+            st["network_message"] = value.strip()
+            save_state(it.guild_id, st)
+            await send_log(it.guild, st, "Network message updated",
+                           f"Network message is now: {st['network_message']}", actor=it.user,
+                           channel_id=_dm_log_channel_id(st) or st.get("log_channel_id"))
+            await it.response.send_message(embed=rnk_success(
+                "Network message updated", st["network_message"],
+                user=it.user), ephemeral=True)
+
+        await interaction.response.send_modal(_TextModal(
+            "Network message", "Message — {partner} {server} {user} {invite}, or 'clear'",
+            placeholder=DEFAULT_NETWORK_MESSAGE,
+            default=state.get("network_message") or "", paragraph=True,
+            on_submit=submit, guild=self._guild(interaction)))
+
+    async def _on_link_unlink(self, interaction: discord.Interaction):
+        guild = self._guild(interaction)
+        state = load_state(self._guild_id(interaction))
+        if state.get("partner_id"):
+            ok, partner_name = await _apply_network_unlink(guild, interaction.user)
+            if ok:
+                await self._refresh(interaction)
+            else:
+                await interaction.response.send_message(embed=rnk_error(
+                    "Not linked", "This server isn't linked to anything.",
+                    user=interaction.user), ephemeral=True)
+            return
+
+        async def submit(it, value):
+            ok, display_name, _in_server = await _apply_network_link(
+                it.guild, it.user, value)
+            if not ok:
+                await it.response.send_message(embed=rnk_error(
+                    "Can't link that server", display_name, user=it.user), ephemeral=True)
+                return
+            await it.response.send_message(embed=rnk_success(
+                "Servers linked", f"Network is now **{_network_name(load_state(it.guild_id), it.guild.name)}**.",
+                user=it.user), ephemeral=True)
+
+        await interaction.response.send_modal(_TextModal(
+            "Link a partner server", "Invite link or server ID",
+            placeholder="https://discord.gg/room",
+            on_submit=submit, guild=guild))
 
 
 class AutopingPanelView(_AuthorizedView):
@@ -5259,7 +5493,7 @@ async def dmtest_slash(interaction: discord.Interaction, user: discord.Member):
     embed = build_welcome_dm_embed(guild.name, text, _partner_name(state),
                                    guild.icon.url if getattr(guild, "icon", None) else None,
                                    role_name=rname, footer=dm.get("custom_footer") or None,
-                                   network_name=_network_name(state, guild.name))
+                                   network_name=_welcome_network_name(state, guild.name))
     status, detail = await _attempt_dm_send(user, embed)
     if status == "sent":
         await interaction.followup.send(embed=rnk_success("Test DM sent", f"Delivered to {user.mention} (role: **{rname}**).", user=interaction.user), ephemeral=True)
@@ -5295,7 +5529,7 @@ async def dmtest_prefix(ctx: commands.Context, user: discord.Member):
     embed = build_welcome_dm_embed(guild.name, text, _partner_name(state),
                                    guild.icon.url if getattr(guild, "icon", None) else None,
                                    role_name=rname, footer=dm.get("custom_footer") or None,
-                                   network_name=_network_name(state, guild.name))
+                                   network_name=_welcome_network_name(state, guild.name))
     status, detail = await _attempt_dm_send(user, embed)
     if status == "sent":
         await _prefix_reply(ctx, embed=rnk_success("Test DM sent", f"Delivered to {user.mention} (role: **{rname}**).", user=ctx.author))
@@ -5531,7 +5765,78 @@ async def network_sharedroles(interaction: discord.Interaction, mode: str):
 
 @client.group(name="network", invoke_without_command=True)
 async def network_prefix(ctx: commands.Context):
-    await _prefix_reply(ctx, embed=rnk_info("network", "Usage: `,network sharedroles on|off`", user=ctx.author))
+    await _prefix_reply(ctx, embed=rnk_info("network", "Usage: `,network setup` • `,network invite on|off` • `,network message <text>` • `,network sharedroles on|off`", user=ctx.author))
+
+
+@network_prefix.command(name="invite")
+@_prefix_dm_admin()
+async def network_invite_prefix(ctx: commands.Context, mode: str = None):
+    state = load_state(ctx.guild.id)
+    if mode is None:
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Partner invite",
+            "on — welcome DMs include the partner invite line." if network_invite_enabled(state)
+            else "off — welcome DMs don't mention the partner.",
+            user=ctx.author))
+        return
+    mode = mode.lower()
+    if mode not in ("on", "off"):
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,network invite on` or `,network invite off`.", user=ctx.author))
+        return
+    state["network_invite_on"] = (mode == "on")
+    save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Partner invite " + mode,
+                   "Welcome DMs include the partner invite line." if mode == "on"
+                   else "Welcome DMs don't mention the partner.",
+                   actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await _prefix_reply(ctx, embed=rnk_success("Partner invite " + mode,
+        "Welcome DMs include the partner invite line." if mode == "on"
+        else "Welcome DMs don't mention the partner. The footer falls back to just the network / server name.",
+        user=ctx.author))
+
+
+@network_prefix.command(name="message")
+@_prefix_dm_admin()
+async def network_message_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    if not text.strip():
+        current = state.get("network_message")
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Network message", current or f"Default: {DEFAULT_NETWORK_MESSAGE}",
+            user=ctx.author))
+        return
+    if text.strip().lower() == "clear":
+        state["network_message"] = None
+        save_state(ctx.guild.id, state)
+        await send_log(ctx.guild, state, "Network message reset",
+                       "Network message is back to the default.", actor=ctx.author,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+        await _prefix_reply(ctx, embed=rnk_success(
+            "Network message reset", f"Back to the default: {DEFAULT_NETWORK_MESSAGE}",
+            user=ctx.author))
+        return
+    if len(text.strip()) > NETWORK_MESSAGE_MAX_CHARS:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Message too long", f"Keep the network message under {NETWORK_MESSAGE_MAX_CHARS} characters.",
+            user=ctx.author))
+        return
+    state["network_message"] = text.strip()
+    save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Network message updated",
+                   f"Network message is now: {state['network_message']}", actor=ctx.author,
+                   channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Network message updated", state["network_message"], user=ctx.author))
+
+
+@network_prefix.command(name="setup")
+@_prefix_dm_admin()
+async def network_setup_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    await _prefix_reply(ctx, embed=build_network_setup_embed(ctx.guild, state, user=ctx.author),
+                        view=NetworkSetupView(ctx.guild))
 
 
 @network_prefix.command(name="sharedroles")
@@ -6422,11 +6727,6 @@ async def on_guild_update(before, after):
 
 @tree.error
 async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    # /forceinvite is Elijah-only: the server owner is totally ignored
-    # too — no denial embed, no DM, no followup, no log entry.
-    _cmd = getattr(interaction, "command", None)
-    if getattr(_cmd, "name", None) == "forceinvite" and not is_bot_owner(interaction.user):
-        return
     # Unauthorized users are totally ignored — no denial embed, no DM,
     # no followup, no log entry.
     if not is_authorized(interaction.user, interaction.guild):
@@ -6470,132 +6770,6 @@ async def help_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, build_help_embed(ctx.author))
 
 
-# ---------------------------------------------------------- forceinvite ----
-# Elijah-only: DM yourself a fresh invite to a server the bot is in.
-# The server owner, staff and everyone else are totally ignored —
-# no DM, no reply, no log entry, and their trigger message is NOT
-# deleted (see the /forceinvite special cases in on_command_error
-# and on_app_command_error). The invite URL is only ever DM'd to
-# Elijah — it never appears in a log, a channel reply, or an
-# ephemeral confirmation.
-
-def _pick_invite_channel(guild):
-    """First usable text channel for an invite: the system channel if
-    the bot can create an invite there, else the first text channel
-    it can. Returns None when there is no usable channel."""
-    channels = []
-    system = getattr(guild, "system_channel", None)
-    if system is not None:
-        channels.append(system)
-    for ch in (getattr(guild, "text_channels", None) or []):
-        if ch not in channels:
-            channels.append(ch)
-    me = getattr(guild, "me", None)
-    for ch in channels:
-        try:
-            perms = ch.permissions_for(me) if me is not None else None
-            if perms is None or getattr(perms, "create_instant_invite", False):
-                return ch
-        except Exception:
-            continue
-    return None
-
-
-async def _create_force_invite(guild):
-    """Create a single-use, never-expiring invite to `guild`.
-    Returns (url, fell_back, error): on success url is set and
-    fell_back says whether the unlimited invite was refused and a
-    standard 24h invite was made instead; on failure url is None
-    and error explains why. Never raises."""
-    channel = _pick_invite_channel(guild)
-    if channel is None:
-        return None, False, "no usable channel"
-    try:
-        invite = await channel.create_invite(
-            max_age=0, max_uses=1, unique=True,
-            reason="🪄 forceinvite — Elijah only")
-        return invite.url, False, None
-    except Exception:
-        pass
-    try:
-        invite = await channel.create_invite(
-            reason="🪄 forceinvite — Elijah only")
-        return invite.url, True, None
-    except Exception as e:
-        return None, False, str(e) or "could not create invite"
-
-
-async def _forceinvite_for(invoker, server_id, *, get_guild=None):
-    """Core forceinvite flow. `invoker` must already be Elijah.
-    Returns ("sent"|"fallback", invite_url) or ("error", message).
-    The invite is DM'd to the invoker only; the log entry names the
-    server but never the invite URL. Never raises."""
-    try:
-        gid = int(str(server_id).strip())
-    except (TypeError, ValueError):
-        return "error", "Give me a server ID — a number, e.g. `/forceinvite 123456789012345678`."
-    if get_guild is None:
-        get_guild = client.get_guild
-    try:
-        guild = get_guild(gid)
-    except Exception:
-        guild = None
-    if guild is None:
-        return "error", "I'm not in that server, so I can't make an invite for it."
-    url, fell_back, error = await _create_force_invite(guild)
-    if url is None:
-        return "error", (f"I couldn't make an invite in **{getattr(guild, 'name', 'that server')}** — "
-                         "I need the Create Instant Invite permission there.")
-    note = ("\nNote: Discord refused the unlimited single-use invite, "
-            "so this one is a standard 24-hour invite instead.") if fell_back else ""
-    try:
-        await invoker.send(embed=rnk_success(
-            "Invite ready",
-            f"Here's your invite to **{getattr(guild, 'name', 'that server')}**:\n{url}{note}",
-            user=invoker))
-    except discord.DiscordException:
-        return "error", "I made the invite but I couldn't DM it to you — your DMs are closed."
-    except Exception:
-        return "error", "I made the invite but I couldn't DM it to you."
-    try:
-        state = load_state(guild.id)
-        await send_log(guild, state, "Force invite created",
-                       f"Single-use invite to {getattr(guild, 'name', 'that server')} made for Elijah."
-                       + (" (24h fallback — the unlimited one was refused.)" if fell_back else ""),
-                       actor=invoker,
-                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
-    except Exception:
-        pass
-    return ("fallback" if fell_back else "sent"), url
-
-
-@tree.command(name="forceinvite", description="DM yourself a fresh invite to a server (Elijah only)")
-@app_commands.describe(server_id="Server ID — right-click the server → Copy Server ID")
-@_slash_owner_only()
-async def forceinvite_slash(interaction: discord.Interaction, server_id: str):
-    status, detail = await _forceinvite_for(interaction.user, server_id)
-    if status == "error":
-        await interaction.response.send_message(
-            embed=rnk_error("Force invite failed", detail,
-                            user=interaction.user), ephemeral=True)
-        return
-    await interaction.response.send_message(
-        embed=rnk_success("Invite sent", "Check your DMs.",
-                          user=interaction.user), ephemeral=True)
-
-
-@client.command(name="forceinvite")
-@_prefix_owner_only()
-async def forceinvite_prefix(ctx: commands.Context, server_id: str = ""):
-    status, detail = await _forceinvite_for(ctx.author, server_id)
-    if status == "error":
-        await _prefix_reply(ctx, embed=rnk_error("Force invite failed", detail,
-                                                 user=ctx.author))
-        return
-    await _prefix_reply(ctx, embed=rnk_success("Invite sent", "Check your DMs.",
-                                               user=ctx.author))
-
-
 @client.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     # Unknown commands are a complete no-op for EVERYONE, including
@@ -6604,11 +6778,6 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     # someone types `,something` that isn't a real command. The
     # trigger message is left exactly as it is.
     if isinstance(error, commands.CommandNotFound):
-        return
-    # /forceinvite is Elijah-only: the server owner is totally ignored
-    # too — no DM, no channel reply, no denial embed, no log entry,
-    # and their trigger message is NOT deleted.
-    if ctx.invoked_with == "forceinvite" and not is_bot_owner(ctx.author):
         return
     # Total silence for unauthorized users: no DM, no channel reply,
     # no denial embed, no log entry — and their trigger message is
