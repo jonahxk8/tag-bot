@@ -4708,211 +4708,33 @@ def test_roleguard_state_migration_bad_snapshot():
     assert cfg["mass_threshold"] == 5
 
 
-# --------------------------------------------------- filterbot: normalizer --
-
-def test_normalizer_strips_zero_width():
-    assert bot.normalize_filter_text("f\u200bu\u200bc\u200bk") == "fuck"
-    assert bot.normalize_filter_text("f\ufeffuck") == "fuck"
-
-
-def test_normalizer_maps_cyrillic_lookalikes():
-    # Cyrillic small letter es (U+0441) looks like Latin c.
-    assert bot.normalize_filter_text("fu\u0441k") == "fuck"
-    # Cyrillic small letter a (U+0430) looks like Latin a.
-    assert bot.normalize_filter_text("b\u0430d") == "bad"
-
-
-def test_normalizer_maps_greek_lookalikes():
-    # Greek small letter upsilon (U+03C5) looks like Latin u.
-    assert bot.normalize_filter_text("f\u03c5ck") == "fuck"
-
-
-def test_normalizer_maps_leet():
-    assert bot.normalize_filter_text("5h1t") == "shit"
-    assert bot.normalize_filter_text("@ss") == "ass"
-    assert bot.normalize_filter_text("7h3") == "the"
-
-
-def test_normalizer_removes_dotted_separators():
-    assert bot.normalize_filter_text("f.u.c.k") == "fuck"
-
-
-def test_normalizer_removes_spaced_single_letters():
-    assert bot.normalize_filter_text("f u c k") == "fuck"
-    assert bot.normalize_filter_text("f u c k you") == "fuck you"
-
-
-def test_normalizer_collapses_repeated_letters():
-    assert bot.normalize_filter_text("fuuuck") == "fuuck"
-    assert bot.normalize_filter_text("off") == "off"
-    assert bot.normalize_filter_text("heeeello") == "heello"
-
-
-def test_normalizer_lowercases():
-    assert bot.normalize_filter_text("FuCk") == "fuck"
-
-
-def test_normalizer_maps_fullwidth():
-    assert bot.normalize_filter_text("\uff46\uff55\uff43\uff4b") == "fuck"
-
-
-def test_normalizer_forms_despaced():
-    assert bot.filterbot_normalized_forms("f u c k off") == ("fuck off", "fuckoff")
-
-
-# ------------------------------------------------------ filterbot: matcher --
-
-def _filterbot_cfg():
-    return bot.filterbot_state({})
-
-
-def test_filterbot_word_boundary_match():
-    matches = bot.filterbot_match("fuck you", _filterbot_cfg())
-    assert any(m["entry"] == "fuck" and m["kind"] == "word" for m in matches)
-
-
-def test_filterbot_word_boundary_no_match_inside_word():
-    # "fuck" must NOT match inside "fucker" — word boundary both sides.
-    matches = bot.filterbot_match("fucker", _filterbot_cfg())
-    assert not any(m["entry"] == "fuck" for m in matches)
-
-
-def test_filterbot_phrase_match():
-    matches = bot.filterbot_match("fuck off now", _filterbot_cfg())
-    assert any(m["entry"] == "fuck off" and m["kind"] == "phrase" for m in matches)
-
-
-def test_filterbot_phrase_match_despaced():
-    matches = bot.filterbot_match("fuckoff", _filterbot_cfg())
-    assert any(m["entry"] == "fuck off" and m["kind"] == "phrase" for m in matches)
-
-
-def test_filterbot_fuzzy_match_distance_one():
-    matches = bot.filterbot_match("you bastarrd", _filterbot_cfg())
-    assert any(m["entry"] == "bastard" and m["kind"] == "fuzzy" for m in matches)
-
-
-def test_filterbot_fuzzy_match_distance_two():
-    matches = bot.filterbot_match("bastxxd", _filterbot_cfg())
-    assert any(m["entry"] == "bastard" and m["kind"] == "fuzzy" for m in matches)
-
-
-def test_filterbot_fuzzy_skips_short_entries():
-    # "fack" is distance 1 from "fuck", but "fuck" is 4 chars — too
-    # short for fuzzy matching, so it must never match that way.
-    matches = bot.filterbot_match("fack", _filterbot_cfg())
-    assert not any(m["entry"] == "fuck" for m in matches)
-
-
-def test_filterbot_allowlisted_word_never_matches():
-    # The default-allowlisted word never matches — not even via fuzzy
-    # (it is edit distance 2 from a longer entry in the packs).
-    word = bot.AUTOMOD_DEFAULT_ALLOWLIST[0]
-    cfg = _filterbot_cfg()
-    assert bot.filterbot_match(word, cfg) == []
-    assert bot.filterbot_match(word + " hello", cfg) == []
-
-
-def test_filterbot_custom_allowlist_never_matches():
-    cfg = _filterbot_cfg()
-    cfg["allowlist"].append("bastard")
-    matches = bot.filterbot_match("you bastard", cfg)
-    assert not any(m["entry"] == "bastard" for m in matches)
-
-
-def test_filterbot_match_is_pure_no_side_effects():
-    cfg = _filterbot_cfg()
-    assert "strikes" not in cfg
-    matches = bot.filterbot_match("fuck you", cfg)
-    assert matches
-    assert "strikes" not in cfg  # matching records nothing
-    assert cfg["dry_run"] is False
-    cfg["dry_run"] = True
-    assert bot.filterbot_state({"filterbot": cfg})["dry_run"] is True
-    assert bot.filterbot_match("fuck you", cfg)  # still pure matches
-
-
-def test_filterbot_word_packs_instant_always_on():
-    cfg = _filterbot_cfg()
-    cfg["languages"] = ["en"]
-    packs = bot.filterbot_word_packs(cfg)
-    assert set(packs) == {"en", "instant"}
-    matches = bot.filterbot_match("free nitro", cfg)
-    assert any(m["pack"] == "instant" for m in matches)
-
-
-def test_filterbot_word_packs_language_toggle():
-    cfg = _filterbot_cfg()
-    cfg["languages"] = ["en"]
-    assert bot.filterbot_match("merde", cfg) == []  # French only
-    assert bot.filterbot_match("merde", _filterbot_cfg()) != []
-
-
-# ----------------------------------------------------- filterbot: unfilter --
-
-def test_unfilter_preview_includes_word_and_phrases():
-    # "fuck" itself, plus every entry containing it as a token
-    # ("fuck off" from the English pack, "fuck a minor" / "fuck minor"
-    # from the always-on instant pack).
-    preview = bot.filterbot_unfilter_preview(_filterbot_cfg(), "fuck")
-    assert "fuck" in preview
-    assert "fuck off" in preview
-    assert "fuck a minor" in preview
-    assert "fuck minor" in preview
-
-
-def test_unfilter_apply_removes_from_matching():
-    cfg = _filterbot_cfg()
-    removed, = bot.filterbot_unfilter_apply(cfg, "fuck")
-    assert "fuck" in removed and "fuck off" in removed and "fuck a minor" in removed
-    assert cfg["removed"]["fuck"] == removed
-    matches = bot.filterbot_match("fuck you", cfg)
-    assert not any(m["entry"] in ("fuck", "fuck off", "fuck a minor") for m in matches)
-
-
-def test_refilter_restores_matching():
-    cfg = _filterbot_cfg()
-    bot.filterbot_unfilter_apply(cfg, "fuck")
-    assert not any(
-        m["entry"] == "fuck" for m in bot.filterbot_match("fuck you", cfg))
-    restored = bot.filterbot_refilter(cfg, "fuck")
-    assert "fuck" in restored and "fuck off" in restored
-    assert "fuck" not in cfg["removed"]
-    assert cfg["unfiltered"] == []
-    matches = bot.filterbot_match("fuck you", cfg)
-    assert any(m["entry"] == "fuck" for m in matches)
-
-
-def test_unfilter_preview_empty_for_unknown_word():
-    assert bot.filterbot_unfilter_preview(_filterbot_cfg(), "zebra") == []
-
-
-def test_filterbot_state_migration_bad_languages():
-    state = {"filterbot": {"languages": ["xx", "en"], "allowlist": "notalist"}}
-    cfg = bot.filterbot_state(state)
-    assert cfg["languages"] == ["en"]
-    assert cfg["allowlist"] == list(bot.AUTOMOD_DEFAULT_ALLOWLIST)
-
-
-# ------------------------------------------- filterbot: block + log only --
-
-def test_filterbot_has_no_strike_system():
-    # The strike helpers are gone entirely — no escalation, no counts.
-    assert not hasattr(bot, "filterbot_strike_action")
-    assert not hasattr(bot, "filterbot_strike_count")
-    assert not hasattr(bot, "STRIKE_ACTIONS")
-    assert not hasattr(bot, "_filterbot_apply_strike")
-    cfg = _filterbot_cfg()
-    assert "strikes" not in cfg
-
-
-def test_filterbot_state_drops_old_strikes():
-    # Old saves carrying a strikes map get it cleaned out on load.
-    cfg = bot.filterbot_state({"filterbot": {"strikes": {"111": 3}}})
-    assert "strikes" not in cfg
-
-
-def _fake_filterbot_message(content, guild_id=999):
+# ------------------------------------------- no in-bot filter (removed) --
+# The in-bot filter is gone entirely: the old slur / profanity /
+# per-language packs and fuzzy matching caused false positives, so
+# the bot has NO interaction with filtered words any more — no
+# matching, no deleting, no logging for them. Discord's native
+# AutoMod rules (see below) do all the filtering. These tests prove
+# the in-bot filter is really gone and that nothing in on_message
+# touches a filtered word.
+
+def test_no_filterbot_command_group():
+    assert "filterbot" not in bot.client.all_commands
+
+
+def test_no_filterbot_helpers():
+    # Every helper that only served the in-bot filter is gone.
+    for name in ("filterbot_match", "filterbot_state",
+                 "filterbot_config_text", "filterbot_word_packs",
+                 "normalize_filter_text", "filterbot_normalized_forms",
+                 "_filterbot_check_message", "filterbot_unfilter_preview",
+                 "filterbot_unfilter_apply", "filterbot_refilter",
+                 "filterbot_add_language", "filterbot_remove_language",
+                 "_levenshtein_lte", "_multiset_shared",
+                 "FILTERBOT_MISSPELLINGS"):
+        assert not hasattr(bot, name), name
+
+
+def _fake_plain_message(content, guild_id=999):
     import types
 
     deleted = []
@@ -4920,18 +4742,7 @@ def _fake_filterbot_message(content, guild_id=999):
     async def _delete():
         deleted.append(True)
 
-    async def _forbidden_send(*args, **kwargs):
-        raise AssertionError("filter must never DM the author")
-
-    async def _forbidden_timeout(*args, **kwargs):
-        raise AssertionError("filter must never time out the author")
-
-    async def _forbidden_kick(*args, **kwargs):
-        raise AssertionError("filter must never kick the author")
-
-    author = types.SimpleNamespace(
-        id=111, send=_forbidden_send, timeout=_forbidden_timeout,
-        kick=_forbidden_kick)
+    author = types.SimpleNamespace(id=111, bot=False)
     channel = types.SimpleNamespace(mention="#general")
     guild = types.SimpleNamespace(id=guild_id, name="Test Server")
     message = types.SimpleNamespace(
@@ -4940,133 +4751,76 @@ def _fake_filterbot_message(content, guild_id=999):
     return message, deleted
 
 
-def test_filterbot_match_deletes_and_logs_only(monkeypatch, tmp_path):
-    import asyncio
-    import types
-    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    calls = _record_send_log(monkeypatch)
-    message, deleted = _fake_filterbot_message("fuck you")
-    asyncio.run(bot._filterbot_check_message(message))
-    assert deleted == [True]
-    assert len(calls) == 1
-    assert calls[0][0][2] == "Filter match"
-    assert "strike" not in calls[0][0][3].lower()
-    # No strike state was written for the author.
-    assert "strikes" not in bot.filterbot_state(bot.load_state(999))
-
-
-def test_filterbot_instant_match_also_only_deletes_and_logs(monkeypatch, tmp_path):
+def test_on_message_never_deletes_or_logs_filtered_words(monkeypatch, tmp_path):
+    # A message full of words the old in-bot filter would have
+    # deleted must now pass through untouched: nothing deleted,
+    # nothing logged. Discord AutoMod handles it, not the bot.
     import asyncio
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
     calls = _record_send_log(monkeypatch)
-    # "free nitro" is an instant-pack (scam) match — it used to jump
-    # straight to ban. Now it is block + log like everything else.
-    message, deleted = _fake_filterbot_message("free nitro")
-    asyncio.run(bot._filterbot_check_message(message))
-    assert deleted == [True]
-    assert len(calls) == 1
-    assert calls[0][0][2] == "Filter match"
-    assert "strikes" not in bot.filterbot_state(bot.load_state(999))
+
+    async def _noop_process_commands(message):
+        return None
+
+    monkeypatch.setattr(bot.client, "process_commands", _noop_process_commands)
+    for content in ("free nitro claim your prize",
+                    "hello everyone, how is your day going"):
+        message, deleted = _fake_plain_message(content)
+        asyncio.run(bot.on_message(message))
+        assert deleted == []
+        assert calls == []
 
 
-def test_filterbot_no_match_deletes_nothing_and_logs_nothing(monkeypatch, tmp_path):
+def test_on_message_still_dispatches_commands(monkeypatch, tmp_path):
+    # Removing the filter must not break dispatch: on_message still
+    # hands the message to the command handler.
     import asyncio
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    calls = _record_send_log(monkeypatch)
-    message, deleted = _fake_filterbot_message("hello everyone")
-    asyncio.run(bot._filterbot_check_message(message))
-    assert deleted == []
-    assert calls == []
+    _record_send_log(monkeypatch)
+    seen = []
+
+    async def _record_process_commands(message):
+        seen.append(message.content)
+
+    monkeypatch.setattr(bot.client, "process_commands", _record_process_commands)
+    message, _deleted = _fake_plain_message("free nitro")
+    asyncio.run(bot.on_message(message))
+    assert seen == ["free nitro"]
 
 
-def test_filterbot_dry_run_logs_only(monkeypatch, tmp_path):
-    import asyncio
+def test_native_automod_untouched():
+    # Discord's own AutoMod is the filter now — all 5 rules, their
+    # keyword sources and the sync machinery must still be there.
+    assert set(bot.AUTOMOD_RULES) == {"slurs", "profanity", "instant",
+                                      "evasion", "profiles"}
+    assert bot.automod_instant_keywords()  # instant-term list intact
+    cfg = bot.automod_state({})
+    assert cfg["languages"] == list(bot.AUTOMOD_LANGUAGES)
+    assert cfg["allowlist"] == list(bot.AUTOMOD_DEFAULT_ALLOWLIST)
+    assert callable(bot.sync_automod_rules)
+    assert "automod" in bot.client.all_commands
+
+
+def test_default_state_has_no_filterbot_key():
+    assert "filterbot" not in bot.default_state()
+
+
+def test_old_state_file_drops_stale_filterbot_key(tmp_path, monkeypatch):
+    import json
     monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    state = bot.load_state(999)
-    cfg = bot.filterbot_state(state)
-    cfg["dry_run"] = True
-    bot.save_state(999, state)
-    calls = _record_send_log(monkeypatch)
-    message, deleted = _fake_filterbot_message("fuck you")
-    asyncio.run(bot._filterbot_check_message(message))
-    assert deleted == []
-    assert len(calls) == 1
-    assert calls[0][0][2] == "Filter dry run"
-
-
-# ------------------------------------------------------ filterbot: config --
-
-def test_filterbot_config_text_default():
-    text = bot.filterbot_config_text(_filterbot_cfg())
-    assert "Filter: on" in text
-    assert "delete the message and log it" in text
-    assert "Dry run: off" in text
-    assert "Languages on (12/12)" in text
-    assert "Word packs:" in text
-    assert "Allowlist:" in text
-    assert "Unfiltered words: 0" in text
-    assert ",filterbot off" in text
-
-
-def test_filterbot_config_text_off_state():
-    cfg = _filterbot_cfg()
-    cfg["enabled"] = False
-    text = bot.filterbot_config_text(cfg)
-    assert "Filter: off" in text
-    assert "nothing is deleted or logged" in text
-
-
-def test_filterbot_off_disables_delete_and_log(monkeypatch, tmp_path):
-    import asyncio
-    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    state = bot.load_state(999)
-    cfg = bot.filterbot_state(state)
-    cfg["enabled"] = False
-    bot.save_state(999, state)
-    calls = _record_send_log(monkeypatch)
-    message, deleted = _fake_filterbot_message("fuck you")
-    asyncio.run(bot._filterbot_check_message(message))
-    assert deleted == []
-    assert calls == []
-
-
-def test_filterbot_on_restores_with_settings_intact(monkeypatch, tmp_path):
-    import asyncio
-    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    state = bot.load_state(999)
-    cfg = bot.filterbot_state(state)
-    cfg["enabled"] = False
-    cfg["dry_run"] = True
-    cfg["languages"] = ["en"]
-    cfg["unfiltered"] = ["fuck"]
-    bot.save_state(999, state)
-    # Back on — settings survive the round trip, filter works again
-    # (dry run, so it logs only and deletes nothing).
-    state = bot.load_state(999)
-    cfg = bot.filterbot_state(state)
-    cfg["enabled"] = True
-    bot.save_state(999, state)
-    reloaded = bot.filterbot_state(bot.load_state(999))
-    assert reloaded["enabled"] is True
-    assert reloaded["dry_run"] is True
-    assert reloaded["languages"] == ["en"]
-    assert reloaded["unfiltered"] == ["fuck"]
-    calls = _record_send_log(monkeypatch)
-    message, deleted = _fake_filterbot_message("free nitro")
-    asyncio.run(bot._filterbot_check_message(message))
-    assert deleted == []
-    assert len(calls) == 1
-    assert calls[0][0][2] == "Filter dry run"
-
-
-def test_filterbot_enabled_persists_across_reload(monkeypatch, tmp_path):
-    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
-    state = bot.load_state(999)
-    bot.filterbot_state(state)["enabled"] = False
-    bot.save_state(999, state)
-    assert bot.filterbot_state(bot.load_state(999))["enabled"] is False
-    # A fresh guild still defaults to on.
-    assert bot.filterbot_state(bot.load_state(1000))["enabled"] is True
+    old_state = {
+        "icons": [], "current_index": -1, "running": False,
+        "interval_minutes": 30, "mode": "order", "next_change": None,
+        "log_channel_id": None,
+        "filterbot": {"enabled": True, "languages": ["en"],
+                      "unfiltered": ["fuck"]},
+    }
+    (tmp_path / "123.json").write_text(json.dumps(old_state))
+    loaded = bot.load_state(123)
+    assert "filterbot" not in loaded
+    # ...and the rest of the old file still loads fine.
+    assert loaded["roleguard"]["enabled"] is True
+    assert loaded["stripstaff"]["inactive_days"] == 30
 
 
 # ---------------------------------------------------------- stripstaff -----
@@ -5160,12 +4914,7 @@ def test_default_state_has_new_module_keys():
     assert state["roleguard"]["mass_window_seconds"] == 60
     assert state["roleguard"]["mass_threshold"] == 5
     assert state["roleguard"]["snapshot"] == {}
-    assert state["filterbot"]["enabled"] is True
-    assert state["filterbot"]["dry_run"] is False
-    assert state["filterbot"]["languages"] == list(bot.AUTOMOD_LANGUAGES)
-    assert state["filterbot"]["unfiltered"] == []
-    assert state["filterbot"]["removed"] == {}
-    assert "strikes" not in state["filterbot"]
+    assert "filterbot" not in state  # in-bot filter removed entirely
     assert state["stripstaff"]["enabled"] is True
     assert state["stripstaff"]["inactive_days"] == 30
     assert state["stripstaff"]["grace_days"] == 7
@@ -5175,8 +4924,7 @@ def test_default_state_has_new_module_keys():
 def test_old_state_gets_new_keys_via_accessors():
     bare = {}
     assert bot.roleguard_state(bare)["enabled"] is True
-    assert bot.filterbot_state(bare)["languages"] == list(bot.AUTOMOD_LANGUAGES)
-    assert bot.filterbot_state(bare)["allowlist"] == list(bot.AUTOMOD_DEFAULT_ALLOWLIST)
+    assert not hasattr(bot, "filterbot_state")  # in-bot filter removed
     assert bot.stripstaff_state(bare)["staff_roles"] == []
     assert bot.stripstaff_state(bare)["activity"] == {}
 
@@ -5193,8 +4941,7 @@ def test_old_state_file_loads_with_new_module_keys(tmp_path, monkeypatch):
     loaded = bot.load_state(123)
     assert loaded["roleguard"]["enabled"] is True
     assert loaded["roleguard"]["mass_threshold"] == 5
-    assert loaded["filterbot"]["enabled"] is True
-    assert loaded["filterbot"]["dry_run"] is False
+    assert "filterbot" not in loaded
     assert loaded["stripstaff"]["inactive_days"] == 30
     assert loaded["stripstaff"]["grace_days"] == 7
 
@@ -5204,11 +4951,10 @@ def test_old_state_file_loads_with_new_module_keys(tmp_path, monkeypatch):
 def test_new_prefix_groups_registered():
     expected = {
         "roleguard": {"status", "snapshot", "whitelist"},
-        "filterbot": {"status", "on", "off", "dryrun", "languages", "language",
-                      "test", "unfilter", "refilter"},
         "stripstaff": {"status", "setstaff", "removestaff", "whitelist",
                        "strip", "restore", "activity"},
     }
+    assert "filterbot" not in bot.client.all_commands
     for name, subs in expected.items():
         group = bot.client.all_commands[name]
         assert subs <= {c.name for c in group.commands}
@@ -5216,4 +4962,4 @@ def test_new_prefix_groups_registered():
 
 def test_no_new_slash_commands():
     names = {c.name for c in bot.tree.get_commands()}
-    assert not ({"roleguard", "filterbot", "stripstaff"} & names)
+    assert not ({"roleguard", "stripstaff"} & names)
