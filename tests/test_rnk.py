@@ -4575,3 +4575,502 @@ def test_automod_commands_registered():
     assert {"setup", "status", "disable", "languages", "language"} <= {c.name for c in prefix_auto.commands}
     prefix_filter = bot.client.all_commands["filter"]
     assert {"allow"} <= {c.name for c in prefix_filter.commands}
+
+
+# ----------------------------------------------------------- role guard -----
+
+class _FakeGuardRole:
+    def __init__(self, rid, name, perms):
+        self.id = rid
+        self.name = name
+        self.permissions = bot.discord.Permissions(perms)
+
+
+def test_roleguard_snapshot_captures_permission_values():
+    roles = [_FakeGuardRole(1, "admin", 8), _FakeGuardRole(2, "mod", 32 | 4)]
+    snap = bot.snapshot_role_permissions(roles)
+    assert snap == {"1": 8, "2": 36}
+
+
+def test_roleguard_diff_flags_dangerous_added():
+    old = {"1": 0}
+    new = [_FakeGuardRole(1, "staff", 8)]  # administrator
+    diffs = bot.role_permission_diff(old, new)
+    assert len(diffs) == 1
+    assert diffs[0]["role_id"] == 1
+    assert diffs[0]["added"] == ["administrator"]
+    assert diffs[0]["dangerous_added"] == ["administrator"]
+
+
+def test_roleguard_diff_flags_each_dangerous_perm():
+    old = {"1": 0}
+    new = [_FakeGuardRole(1, "staff", 8 | 32 | 268435456 | 4)]
+    diffs = bot.role_permission_diff(old, new)
+    assert diffs[0]["dangerous_added"] == [
+        "administrator", "ban_members", "manage_guild", "manage_roles"]
+
+
+def test_roleguard_diff_ignores_non_dangerous_changes():
+    old = {"1": 1024}  # view channel
+    new = [_FakeGuardRole(1, "staff", 1024 | 2048)]  # + send messages
+    diffs = bot.role_permission_diff(old, new)
+    assert len(diffs) == 1
+    assert diffs[0]["added"] == ["send_messages"]
+    assert diffs[0]["dangerous_added"] == []
+
+
+def test_roleguard_diff_ignores_unchanged_roles():
+    old = {"1": 8, "2": 0}
+    new = [_FakeGuardRole(1, "admin", 8), _FakeGuardRole(2, "plain", 0)]
+    assert bot.role_permission_diff(old, new) == []
+
+
+def test_roleguard_diff_new_role_counts_as_added():
+    new = [_FakeGuardRole(9, "fresh", 8)]
+    diffs = bot.role_permission_diff({}, new)
+    assert len(diffs) == 1
+    assert diffs[0]["dangerous_added"] == ["administrator"]
+
+
+def test_bot_can_manage_role_below_top():
+    assert bot.bot_can_manage_role(5, 10) is True
+
+
+def test_bot_can_manage_role_false_at_or_above_top():
+    assert bot.bot_can_manage_role(10, 10) is False
+    assert bot.bot_can_manage_role(11, 10) is False
+
+
+def test_roleguard_whitelist_user():
+    cfg = bot.roleguard_state({})
+    cfg["whitelist_users"] = [111]
+    assert bot.roleguard_whitelisted(cfg, 111, []) is True
+    assert bot.roleguard_whitelisted(cfg, 222, []) is False
+
+
+def test_roleguard_whitelist_role():
+    cfg = bot.roleguard_state({})
+    cfg["whitelist_roles"] = [10]
+    assert bot.roleguard_whitelisted(cfg, 222, [10, 20]) is True
+    assert bot.roleguard_whitelisted(cfg, 222, [20]) is False
+
+
+def _roleguard_now():
+    return bot.datetime(2026, 12, 9, 12, 0, tzinfo=bot.timezone.utc)
+
+
+def test_record_role_change_alerts_at_threshold():
+    cfg = bot.roleguard_state({})
+    now = _roleguard_now()
+    for i in range(4):
+        alert, count = bot.record_role_change(cfg, 111, 200 + i, [10], [], now)
+    assert (alert, count) == (False, 4)
+    alert, count = bot.record_role_change(cfg, 111, 205, [10], [], now)
+    assert (alert, count) == (True, 5)
+
+
+def test_record_role_change_no_alert_below_threshold():
+    cfg = bot.roleguard_state({})
+    now = _roleguard_now()
+    alert, count = (False, 0)
+    for i in range(3):
+        alert, count = bot.record_role_change(cfg, 111, 200 + i, [10], [], now)
+    assert (alert, count) == (False, 3)
+
+
+def test_record_role_change_window_expiry():
+    cfg = bot.roleguard_state({})
+    now = _roleguard_now()
+    bot.record_role_change(cfg, 111, 200, [10], [], now)
+    later = now + bot.timedelta(seconds=61)  # window is 60s
+    alert, count = bot.record_role_change(cfg, 111, 201, [10], [], later)
+    assert (alert, count) == (False, 1)
+
+
+def test_record_role_change_counts_per_actor():
+    cfg = bot.roleguard_state({})
+    now = _roleguard_now()
+    for i in range(3):
+        bot.record_role_change(cfg, 111, 200 + i, [10], [], now)
+    alert, count = bot.record_role_change(cfg, 222, 300, [10], [], now)
+    assert (alert, count) == (False, 1)
+    alert, count = bot.record_role_change(cfg, 111, 203, [10], [], now)
+    assert (alert, count) == (False, 4)
+
+
+def test_roleguard_state_migration_bad_snapshot():
+    state = {"roleguard": {"snapshot": "junk", "whitelist_roles": "nope"}}
+    cfg = bot.roleguard_state(state)
+    assert cfg["snapshot"] == {}
+    assert cfg["whitelist_roles"] == []
+    assert cfg["enabled"] is True
+    assert cfg["mass_window_seconds"] == 60
+    assert cfg["mass_threshold"] == 5
+
+
+# --------------------------------------------------- filterbot: normalizer --
+
+def test_normalizer_strips_zero_width():
+    assert bot.normalize_filter_text("f\u200bu\u200bc\u200bk") == "fuck"
+    assert bot.normalize_filter_text("f\ufeffuck") == "fuck"
+
+
+def test_normalizer_maps_cyrillic_lookalikes():
+    # Cyrillic small letter es (U+0441) looks like Latin c.
+    assert bot.normalize_filter_text("fu\u0441k") == "fuck"
+    # Cyrillic small letter a (U+0430) looks like Latin a.
+    assert bot.normalize_filter_text("b\u0430d") == "bad"
+
+
+def test_normalizer_maps_greek_lookalikes():
+    # Greek small letter upsilon (U+03C5) looks like Latin u.
+    assert bot.normalize_filter_text("f\u03c5ck") == "fuck"
+
+
+def test_normalizer_maps_leet():
+    assert bot.normalize_filter_text("5h1t") == "shit"
+    assert bot.normalize_filter_text("@ss") == "ass"
+    assert bot.normalize_filter_text("7h3") == "the"
+
+
+def test_normalizer_removes_dotted_separators():
+    assert bot.normalize_filter_text("f.u.c.k") == "fuck"
+
+
+def test_normalizer_removes_spaced_single_letters():
+    assert bot.normalize_filter_text("f u c k") == "fuck"
+    assert bot.normalize_filter_text("f u c k you") == "fuck you"
+
+
+def test_normalizer_collapses_repeated_letters():
+    assert bot.normalize_filter_text("fuuuck") == "fuuck"
+    assert bot.normalize_filter_text("off") == "off"
+    assert bot.normalize_filter_text("heeeello") == "heello"
+
+
+def test_normalizer_lowercases():
+    assert bot.normalize_filter_text("FuCk") == "fuck"
+
+
+def test_normalizer_maps_fullwidth():
+    assert bot.normalize_filter_text("\uff46\uff55\uff43\uff4b") == "fuck"
+
+
+def test_normalizer_forms_despaced():
+    assert bot.filterbot_normalized_forms("f u c k off") == ("fuck off", "fuckoff")
+
+
+# ------------------------------------------------------ filterbot: matcher --
+
+def _filterbot_cfg():
+    return bot.filterbot_state({})
+
+
+def test_filterbot_word_boundary_match():
+    matches = bot.filterbot_match("fuck you", _filterbot_cfg())
+    assert any(m["entry"] == "fuck" and m["kind"] == "word" for m in matches)
+
+
+def test_filterbot_word_boundary_no_match_inside_word():
+    # "fuck" must NOT match inside "fucker" — word boundary both sides.
+    matches = bot.filterbot_match("fucker", _filterbot_cfg())
+    assert not any(m["entry"] == "fuck" for m in matches)
+
+
+def test_filterbot_phrase_match():
+    matches = bot.filterbot_match("fuck off now", _filterbot_cfg())
+    assert any(m["entry"] == "fuck off" and m["kind"] == "phrase" for m in matches)
+
+
+def test_filterbot_phrase_match_despaced():
+    matches = bot.filterbot_match("fuckoff", _filterbot_cfg())
+    assert any(m["entry"] == "fuck off" and m["kind"] == "phrase" for m in matches)
+
+
+def test_filterbot_fuzzy_match_distance_one():
+    matches = bot.filterbot_match("you bastarrd", _filterbot_cfg())
+    assert any(m["entry"] == "bastard" and m["kind"] == "fuzzy" for m in matches)
+
+
+def test_filterbot_fuzzy_match_distance_two():
+    matches = bot.filterbot_match("bastxxd", _filterbot_cfg())
+    assert any(m["entry"] == "bastard" and m["kind"] == "fuzzy" for m in matches)
+
+
+def test_filterbot_fuzzy_skips_short_entries():
+    # "fack" is distance 1 from "fuck", but "fuck" is 4 chars — too
+    # short for fuzzy matching, so it must never match that way.
+    matches = bot.filterbot_match("fack", _filterbot_cfg())
+    assert not any(m["entry"] == "fuck" for m in matches)
+
+
+def test_filterbot_allowlisted_word_never_matches():
+    # The default-allowlisted word never matches — not even via fuzzy
+    # (it is edit distance 2 from a longer entry in the packs).
+    word = bot.AUTOMOD_DEFAULT_ALLOWLIST[0]
+    cfg = _filterbot_cfg()
+    assert bot.filterbot_match(word, cfg) == []
+    assert bot.filterbot_match(word + " hello", cfg) == []
+
+
+def test_filterbot_custom_allowlist_never_matches():
+    cfg = _filterbot_cfg()
+    cfg["allowlist"].append("bastard")
+    matches = bot.filterbot_match("you bastard", cfg)
+    assert not any(m["entry"] == "bastard" for m in matches)
+
+
+def test_filterbot_match_is_pure_no_side_effects():
+    cfg = _filterbot_cfg()
+    before = dict(cfg["strikes"])
+    matches = bot.filterbot_match("fuck you", cfg)
+    assert matches
+    assert cfg["strikes"] == before  # matching alone strikes nobody
+    assert cfg["dry_run"] is False
+    cfg["dry_run"] = True
+    assert bot.filterbot_state({"filterbot": cfg})["dry_run"] is True
+    assert bot.filterbot_match("fuck you", cfg)  # still pure matches
+
+
+def test_filterbot_word_packs_instant_always_on():
+    cfg = _filterbot_cfg()
+    cfg["languages"] = ["en"]
+    packs = bot.filterbot_word_packs(cfg)
+    assert set(packs) == {"en", "instant"}
+    matches = bot.filterbot_match("free nitro", cfg)
+    assert any(m["pack"] == "instant" for m in matches)
+
+
+def test_filterbot_word_packs_language_toggle():
+    cfg = _filterbot_cfg()
+    cfg["languages"] = ["en"]
+    assert bot.filterbot_match("merde", cfg) == []  # French only
+    assert bot.filterbot_match("merde", _filterbot_cfg()) != []
+
+
+# ----------------------------------------------------- filterbot: unfilter --
+
+def test_unfilter_preview_includes_word_and_phrases():
+    # "fuck" itself, plus every entry containing it as a token
+    # ("fuck off" from the English pack, "fuck a minor" / "fuck minor"
+    # from the always-on instant pack).
+    preview = bot.filterbot_unfilter_preview(_filterbot_cfg(), "fuck")
+    assert "fuck" in preview
+    assert "fuck off" in preview
+    assert "fuck a minor" in preview
+    assert "fuck minor" in preview
+
+
+def test_unfilter_apply_removes_from_matching():
+    cfg = _filterbot_cfg()
+    removed, = bot.filterbot_unfilter_apply(cfg, "fuck")
+    assert "fuck" in removed and "fuck off" in removed and "fuck a minor" in removed
+    assert cfg["removed"]["fuck"] == removed
+    matches = bot.filterbot_match("fuck you", cfg)
+    assert not any(m["entry"] in ("fuck", "fuck off", "fuck a minor") for m in matches)
+
+
+def test_refilter_restores_matching():
+    cfg = _filterbot_cfg()
+    bot.filterbot_unfilter_apply(cfg, "fuck")
+    assert not any(
+        m["entry"] == "fuck" for m in bot.filterbot_match("fuck you", cfg))
+    restored = bot.filterbot_refilter(cfg, "fuck")
+    assert "fuck" in restored and "fuck off" in restored
+    assert "fuck" not in cfg["removed"]
+    assert cfg["unfiltered"] == []
+    matches = bot.filterbot_match("fuck you", cfg)
+    assert any(m["entry"] == "fuck" for m in matches)
+
+
+def test_unfilter_preview_empty_for_unknown_word():
+    assert bot.filterbot_unfilter_preview(_filterbot_cfg(), "zebra") == []
+
+
+def test_filterbot_state_migration_bad_languages():
+    state = {"filterbot": {"languages": ["xx", "en"], "allowlist": "notalist"}}
+    cfg = bot.filterbot_state(state)
+    assert cfg["languages"] == ["en"]
+    assert cfg["allowlist"] == list(bot.AUTOMOD_DEFAULT_ALLOWLIST)
+
+
+# ------------------------------------------------------- filterbot: strikes -
+
+def test_strikes_escalate():
+    cfg = _filterbot_cfg()
+    actions = [bot.filterbot_strike_action(cfg, 111) for _ in range(5)]
+    assert actions == ["warn", "timeout_10m", "timeout_1h", "kick", "ban"]
+
+
+def test_strikes_stay_at_ban():
+    cfg = _filterbot_cfg()
+    for _ in range(5):
+        bot.filterbot_strike_action(cfg, 111)
+    assert bot.filterbot_strike_action(cfg, 111) == "ban"
+    assert bot.filterbot_strike_count(cfg, 111) == 6
+
+
+def test_strikes_severe_jumps_to_ban():
+    cfg = _filterbot_cfg()
+    assert bot.filterbot_strike_action(cfg, 222, severe=True) == "ban"
+    assert bot.filterbot_strike_count(cfg, 222) == 1
+
+
+def test_strikes_counts_per_user_independent():
+    cfg = _filterbot_cfg()
+    bot.filterbot_strike_action(cfg, 111)
+    bot.filterbot_strike_action(cfg, 111)
+    bot.filterbot_strike_action(cfg, 333)
+    assert bot.filterbot_strike_count(cfg, 111) == 2
+    assert bot.filterbot_strike_count(cfg, 333) == 1
+    assert bot.filterbot_strike_count(cfg, 999) == 0
+
+
+# ---------------------------------------------------------- stripstaff -----
+
+def _stripstaff_cfg():
+    return bot.stripstaff_state({})
+
+
+def _stripstaff_now():
+    return bot.datetime(2026, 12, 9, 12, 0, tzinfo=bot.timezone.utc)
+
+
+def test_stripstaff_due_ok_when_recent():
+    cfg = _stripstaff_cfg()
+    now = _stripstaff_now()
+    bot.record_activity(cfg, 7, now)
+    assert bot.stripstaff_due(cfg, 7, now + bot.timedelta(days=1)) == "ok"
+
+
+def test_stripstaff_due_warn_after_inactive_days():
+    cfg = _stripstaff_cfg()
+    now = _stripstaff_now()
+    bot.record_activity(cfg, 7, now)
+    assert bot.stripstaff_due(cfg, 7, now + bot.timedelta(days=29)) == "ok"
+    assert bot.stripstaff_due(cfg, 7, now + bot.timedelta(days=30)) == "warn"
+    assert bot.stripstaff_due(cfg, 7, now + bot.timedelta(days=36)) == "warn"
+
+
+def test_stripstaff_due_strip_after_inactive_plus_grace():
+    cfg = _stripstaff_cfg()
+    now = _stripstaff_now()
+    bot.record_activity(cfg, 7, now)
+    assert bot.stripstaff_due(cfg, 7, now + bot.timedelta(days=37)) == "strip"
+    assert bot.stripstaff_due(cfg, 7, now + bot.timedelta(days=60)) == "strip"
+
+
+def test_stripstaff_never_tracked_is_ok():
+    cfg = _stripstaff_cfg()
+    assert bot.stripstaff_due(cfg, 7, _stripstaff_now()) == "ok"
+
+
+def test_stripstaff_warned_flag_prevents_rewarn():
+    cfg = _stripstaff_cfg()
+    now = _stripstaff_now()
+    bot.record_activity(cfg, 7, now)
+    later = now + bot.timedelta(days=31)
+    assert bot.stripstaff_should_warn(cfg, 7, later) is True
+    bot.stripstaff_mark_warned(cfg, 7, later)
+    assert bot.stripstaff_should_warn(cfg, 7, later) is False
+    assert bot.stripstaff_due(cfg, 7, later) == "warn"  # still due, just warned
+
+
+def test_stripstaff_record_activity_clears_warned():
+    cfg = _stripstaff_cfg()
+    now = _stripstaff_now()
+    bot.record_activity(cfg, 7, now)
+    later = now + bot.timedelta(days=31)
+    bot.stripstaff_mark_warned(cfg, 7, later)
+    assert "7" in cfg["warned"]
+    bot.record_activity(cfg, 7, later)
+    assert cfg["warned"] == {}
+    assert bot.last_activity(cfg, 7) == later.isoformat()
+
+
+def test_stripstaff_roles_to_remove_excludes_whitelist_and_non_staff():
+    # member has staff role 10, whitelisted staff role 20, non-staff 30
+    assert bot.stripstaff_roles_to_remove([10, 20, 30], [10, 20], [20]) == [10]
+    assert bot.stripstaff_roles_to_remove([20, 30], [10, 20], [20]) == []
+    assert bot.stripstaff_roles_to_remove([10], [10, 20], []) == [10]
+
+
+def test_stripstaff_saved_roles_round_trip(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.default_state()
+    cfg = bot.stripstaff_state(state)
+    cfg["saved_roles"]["5"] = [10, 20]
+    bot.save_state(123, state)
+    loaded = bot.load_state(123)
+    assert bot.stripstaff_state(loaded)["saved_roles"]["5"] == [10, 20]
+    saved = bot.stripstaff_state(loaded)["saved_roles"].pop("5")
+    assert saved == [10, 20]
+    assert "5" not in bot.stripstaff_state(loaded)["saved_roles"]
+
+
+# ------------------------------------------- state defaults / migration ----
+
+def test_default_state_has_new_module_keys():
+    state = bot.default_state()
+    assert state["roleguard"]["enabled"] is True
+    assert state["roleguard"]["mass_window_seconds"] == 60
+    assert state["roleguard"]["mass_threshold"] == 5
+    assert state["roleguard"]["snapshot"] == {}
+    assert state["filterbot"]["enabled"] is True
+    assert state["filterbot"]["dry_run"] is False
+    assert state["filterbot"]["languages"] == list(bot.AUTOMOD_LANGUAGES)
+    assert state["filterbot"]["unfiltered"] == []
+    assert state["filterbot"]["removed"] == {}
+    assert state["filterbot"]["strikes"] == {}
+    assert state["stripstaff"]["enabled"] is True
+    assert state["stripstaff"]["inactive_days"] == 30
+    assert state["stripstaff"]["grace_days"] == 7
+    assert state["stripstaff"]["staff_roles"] == []
+
+
+def test_old_state_gets_new_keys_via_accessors():
+    bare = {}
+    assert bot.roleguard_state(bare)["enabled"] is True
+    assert bot.filterbot_state(bare)["languages"] == list(bot.AUTOMOD_LANGUAGES)
+    assert bot.filterbot_state(bare)["allowlist"] == list(bot.AUTOMOD_DEFAULT_ALLOWLIST)
+    assert bot.stripstaff_state(bare)["staff_roles"] == []
+    assert bot.stripstaff_state(bare)["activity"] == {}
+
+
+def test_old_state_file_loads_with_new_module_keys(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    old_state = {
+        "icons": [], "current_index": -1, "running": False,
+        "interval_minutes": 30, "mode": "order", "next_change": None,
+        "log_channel_id": None,
+    }
+    (tmp_path / "123.json").write_text(json.dumps(old_state))
+    loaded = bot.load_state(123)
+    assert loaded["roleguard"]["enabled"] is True
+    assert loaded["roleguard"]["mass_threshold"] == 5
+    assert loaded["filterbot"]["enabled"] is True
+    assert loaded["filterbot"]["dry_run"] is False
+    assert loaded["stripstaff"]["inactive_days"] == 30
+    assert loaded["stripstaff"]["grace_days"] == 7
+
+
+# ------------------------------------------------- new prefix groups --------
+
+def test_new_prefix_groups_registered():
+    expected = {
+        "roleguard": {"status", "snapshot", "whitelist"},
+        "filterbot": {"status", "on", "off", "dryrun", "languages", "language",
+                      "test", "unfilter", "refilter", "strikes"},
+        "stripstaff": {"status", "setstaff", "removestaff", "whitelist",
+                       "strip", "restore", "activity"},
+    }
+    for name, subs in expected.items():
+        group = bot.client.all_commands[name]
+        assert subs <= {c.name for c in group.commands}
+
+
+def test_no_new_slash_commands():
+    names = {c.name for c in bot.tree.get_commands()}
+    assert not ({"roleguard", "filterbot", "stripstaff"} & names)

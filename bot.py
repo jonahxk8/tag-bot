@@ -2187,6 +2187,597 @@ def automod_status_lines(guild, state) -> list:
     lines.append("Allowed words: " + (", ".join(f"`{w}`" for w in allow)
                                       if allow else "none"))
     return lines
+
+
+def _parse_iso_timestamp(value):
+    """datetime from an ISO string (or the datetime itself), or None.
+    Shared by the role-guard / filterbot / stripstaff pure helpers —
+    state files store ISO strings, tests pass datetimes."""
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    try:
+        text = str(value)
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------- role guard ------
+# Guards role permissions: snapshots every role's permission bits, and
+# reverts a dangerous permission grant (administrator / manage guild /
+# manage roles / ban) made by someone not whitelisted. Mass role
+# grants/removals by one actor are logged too.
+
+DANGEROUS_PERMS = {"administrator", "manage_guild", "manage_roles", "ban_members"}
+
+
+def _role_perm_value(role) -> int:
+    perms = getattr(role, "permissions", 0)
+    return int(getattr(perms, "value", perms))
+
+
+def _perm_names(value: int) -> list:
+    return [name for name, enabled in discord.Permissions(value) if enabled]
+
+
+def snapshot_role_permissions(roles) -> dict:
+    """{str(role_id): permission bitfield} for every role given."""
+    return {str(getattr(r, "id")): _role_perm_value(r) for r in (roles or [])}
+
+
+def role_permission_diff(old_snapshot, new_roles) -> list:
+    """One entry per role whose permissions changed (or that is new):
+    {role_id, name, added, removed, dangerous_added}. Roles whose
+    permissions didn't change, and roles that disappeared, are skipped
+    (a deleted role has nothing to revert)."""
+    old = {str(k): int(v) for k, v in (old_snapshot or {}).items()}
+    diffs = []
+    for role in (new_roles or []):
+        rid = str(getattr(role, "id"))
+        new_value = _role_perm_value(role)
+        old_value = old.get(rid, 0)
+        if new_value == old_value:
+            continue
+        new_names = set(_perm_names(new_value))
+        old_names = set(_perm_names(old_value))
+        added = sorted(new_names - old_names)
+        removed = sorted(old_names - new_names)
+        diffs.append({
+            "role_id": int(rid),
+            "name": getattr(role, "name", "?"),
+            "added": added,
+            "removed": removed,
+            "dangerous_added": sorted(set(added) & DANGEROUS_PERMS),
+        })
+    return diffs
+
+
+def bot_can_manage_role(role_position, bot_top_position) -> bool:
+    """Discord only lets the bot edit roles below its own top role."""
+    return int(role_position) < int(bot_top_position)
+
+
+def roleguard_state(state: dict) -> dict:
+    """Return state['roleguard'], migrating/merging defaults in place."""
+    cfg = state.get("roleguard")
+    if not isinstance(cfg, dict):
+        cfg = {}
+        state["roleguard"] = cfg
+    cfg.setdefault("enabled", True)
+    snapshot = cfg.get("snapshot")
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    cfg["snapshot"] = {str(k): int(v) for k, v in snapshot.items()}
+    for key in ("whitelist_roles", "whitelist_users"):
+        vals = cfg.get(key)
+        if not isinstance(vals, list):
+            vals = []
+        cfg[key] = [int(v) for v in vals]
+    cfg.setdefault("mass_window_seconds", 60)
+    cfg.setdefault("mass_threshold", 5)
+    if not isinstance(cfg.get("recent"), list):
+        cfg["recent"] = []
+    return cfg
+
+
+def roleguard_whitelisted(cfg, user_id, member_role_ids) -> bool:
+    """True when the user, or any of their roles, is whitelisted."""
+    if int(user_id) in [int(u) for u in (cfg.get("whitelist_users") or [])]:
+        return True
+    wl_roles = {int(r) for r in (cfg.get("whitelist_roles") or [])}
+    return bool(wl_roles & {int(r) for r in (member_role_ids or [])})
+
+
+def record_role_change(cfg, actor_id, member_id, added_role_ids, removed_role_ids, now) -> tuple:
+    """Record one role grant/removal event by an actor. Entries older
+    than mass_window_seconds are pruned first. Returns (alert, count):
+    alert when this actor has made >= mass_threshold changes inside
+    the window."""
+    now_dt = now if isinstance(now, datetime) else _parse_iso_timestamp(now)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    window = int(cfg.get("mass_window_seconds", 60))
+    threshold = int(cfg.get("mass_threshold", 5))
+    recent = cfg.get("recent")
+    if not isinstance(recent, list):
+        recent = []
+        cfg["recent"] = recent
+    cutoff = now_dt - timedelta(seconds=window)
+    recent[:] = [e for e in recent
+                 if _parse_iso_timestamp(e.get("at")) is not None
+                 and _parse_iso_timestamp(e.get("at")) >= cutoff]
+    recent.append({
+        "at": now_dt.isoformat(),
+        "actor": int(actor_id),
+        "member": int(member_id),
+        "added": [int(r) for r in (added_role_ids or [])],
+        "removed": [int(r) for r in (removed_role_ids or [])],
+    })
+    count = sum(1 for e in recent if int(e.get("actor", -1)) == int(actor_id))
+    return (count >= threshold, count)
+
+
+# ------------------------------------------------------------ filterbot -----
+# In-bot word filter — separate from Discord's AutoMod rules (see
+# automod_state): 🪄 itself deletes the message and strikes the
+# author. Normalizes lookalikes / leetspeak / separators / repeated
+# letters first, then matches word packs built from the same language
+# lists AutoMod uses (by reference, never duplicated here).
+
+_FILTER_ZERO_WIDTH = {"\u200b", "\u200c", "\u200d", "\ufeff"}
+
+_FILTER_HOMOGLYPHS = {
+    # Cyrillic lookalikes for a-z
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x",
+    "і": "i", "ј": "j", "ѕ": "s", "у": "y", "к": "k", "м": "m",
+    "н": "h", "т": "t", "в": "b", "д": "d", "п": "n", "г": "r",
+    # Greek lookalikes for a-z
+    "α": "a", "ε": "e", "ο": "o", "ρ": "p", "ν": "v", "ι": "i",
+    "κ": "k", "τ": "t", "χ": "x", "η": "n", "μ": "u", "β": "b",
+    "γ": "y", "ω": "w", "δ": "d", "λ": "l", "σ": "o", "υ": "u",
+}
+
+_FILTER_LEET = {"0": "o", "1": "i", "3": "e", "4": "a", "5": "s",
+                "7": "t", "@": "a", "$": "s", "!": "i"}
+
+# Common misspellings of the top profanity entries only — variants
+# people actually type. No new slurs. These live in the English
+# profanity pack, so they follow its on/off toggle.
+FILTERBOT_MISSPELLINGS = ["fuk", "fck", "shyt", "sht", "bich", "btch",
+                          "dck", "cnt"]
+
+
+def _fullwidth_to_ascii(ch: str) -> str:
+    code = ord(ch)
+    if 0xFF01 <= code <= 0xFF5E:
+        return chr(code - 0xFEE0)
+    if code == 0x3000:
+        return " "
+    return ch
+
+
+def normalize_filter_text(text: str) -> str:
+    """Lowercase + strip zero-width chars + map lookalikes/fullwidth to
+    ASCII + map leetspeak + drop separators inside words + collapse
+    runs of 3+ repeated letters to 2 (so 'fuuuck' -> 'fuuck'; 'off'
+    stays 'off')."""
+    text = (text or "").lower()
+    out = []
+    for ch in text:
+        if ch in _FILTER_ZERO_WIDTH:
+            continue
+        ch = _fullwidth_to_ascii(ch)
+        ch = _FILTER_HOMOGLYPHS.get(ch, ch)
+        ch = _FILTER_LEET.get(ch, ch)
+        out.append(ch)
+    text = "".join(out)
+    # Separators inside a word: "f.u.c.k" -> "fuck".
+    text = re.sub(r"(?<=[a-z0-9])[.\-_*·•]+(?=[a-z0-9])", "", text)
+    # Spaces between single letters: "f u c k" -> "fuck".
+    words = text.split(" ")
+    merged = []
+    run = []
+    for word in words:
+        if len(word) == 1 and word.isalpha():
+            run.append(word)
+            continue
+        if run:
+            merged.append("".join(run) if len(run) > 1 else run[0])
+            run = []
+        merged.append(word)
+    if run:
+        merged.append("".join(run) if len(run) > 1 else run[0])
+    text = " ".join(merged)
+    # Collapse runs of 3+ repeated characters to 2.
+    text = re.sub(r"(.)\1{2,}", r"\1\1", text)
+    return text
+
+
+def filterbot_normalized_forms(text: str) -> tuple:
+    """(normalized text, de-spaced text) — the de-spaced form is for
+    multi-word (phrase) matching."""
+    normalized = normalize_filter_text(text)
+    despaced = re.sub(r"\s+", "", normalized)
+    return normalized, despaced
+
+
+def filterbot_word_packs(cfg) -> dict:
+    """{lang_key: [entries]} — slurs + profanity of each enabled
+    language (lowercased), plus an always-on 'instant' pack from the
+    instant-term list. The English pack also carries the common
+    misspelling list. Entries come from the shared AutoMod lists by
+    reference — never duplicated here."""
+    packs = {}
+    for lang in (cfg.get("languages") or []):
+        if lang not in AUTOMOD_LANGUAGES:
+            continue
+        _label, slurs, profanity = AUTOMOD_LANGUAGES[lang]
+        entries = []
+        for word in list(slurs) + list(profanity):
+            word = str(word).lower()
+            if word and word not in entries:
+                entries.append(word)
+        if lang == "en":
+            for word in FILTERBOT_MISSPELLINGS:
+                if word not in entries:
+                    entries.append(word)
+        packs[lang] = entries
+    packs["instant"] = [str(w).lower() for w in AUTOMOD_INSTANT_TERMS]
+    return packs
+
+
+def _filterbot_pack_entries(cfg) -> list:
+    """[(entry, pack_label, lang_key)] — one row per pack entry, de-
+    duplicated by entry (first pack wins). pack_label is what status /
+    test replies show, e.g. 'profanity (English)', 'slurs (Arabic)',
+    'instant'."""
+    rows = []
+    seen = set()
+    for lang in (cfg.get("languages") or []):
+        if lang not in AUTOMOD_LANGUAGES:
+            continue
+        label, slurs, profanity = AUTOMOD_LANGUAGES[lang]
+        for word, kind in ([(w, "slurs") for w in slurs]
+                           + [(w, "profanity") for w in profanity]):
+            entry = str(word).lower()
+            if entry and entry not in seen:
+                seen.add(entry)
+                rows.append((entry, f"{kind} ({label})", lang))
+        if lang == "en":
+            for word in FILTERBOT_MISSPELLINGS:
+                if word not in seen:
+                    seen.add(word)
+                    rows.append((word, f"profanity ({label})", lang))
+    for word in AUTOMOD_INSTANT_TERMS:
+        entry = str(word).lower()
+        if entry and entry not in seen:
+            seen.add(entry)
+            rows.append((entry, "instant", "instant"))
+    return rows
+
+
+def _levenshtein_lte(a: str, b: str, max_dist: int) -> int:
+    """Levenshtein distance, capped: returns max_dist + 1 as soon as
+    it is clear the distance exceeds it. Lengths here are short
+    (single words), so plain DP with an early exit is enough."""
+    if abs(len(a) - len(b)) > max_dist:
+        return max_dist + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * len(b)
+        row_min = cur[0]
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            row_min = min(row_min, cur[j])
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = cur
+    return prev[len(b)]
+
+
+def _multiset_shared(a: str, b: str) -> int:
+    """Characters shared by both strings (multiset intersection size).
+    A distance <= d pair must share at least max(len) - d of them —
+    a cheap pre-filter before the real Levenshtein."""
+    counts = {}
+    for ch in a:
+        counts[ch] = counts.get(ch, 0) + 1
+    shared = 0
+    for ch in b:
+        if counts.get(ch, 0) > 0:
+            counts[ch] -= 1
+            shared += 1
+    return shared
+
+
+def filterbot_match(text, cfg) -> list:
+    """Pure: [{entry, pack, kind}] for every pack entry the text trips.
+    kind is 'word' (word-boundary), 'phrase' (multi-word entry) or
+    'fuzzy' (edit distance 1-2, entries longer than 4 chars only).
+    Allowlisted and unfiltered entries never match. No side effects."""
+    normalized, despaced = filterbot_normalized_forms(text)
+    allow = {str(w).lower() for w in (cfg.get("allowlist") or [])}
+    removed = set()
+    for entries in (cfg.get("removed") or {}).values():
+        removed.update(str(e).lower() for e in entries)
+    unfiltered = {str(w).lower() for w in (cfg.get("unfiltered") or [])}
+
+    def _blocked(entry):
+        return entry in allow or entry in removed or entry in unfiltered
+
+    pack_entries = _filterbot_pack_entries(cfg)
+    matches = []
+    seen = set()
+    for entry, pack, _lang in pack_entries:
+        if _blocked(entry):
+            continue
+        if " " in entry:
+            # Phrase: match on the de-spaced form ("fuck off" also
+            # catches "fuckoff" / "f u c k off").
+            if entry.replace(" ", "") in despaced:
+                key = (entry, "phrase")
+                if key not in seen:
+                    seen.add(key)
+                    matches.append({"entry": entry, "pack": pack, "kind": "phrase"})
+            continue
+        if re.search(r"\b" + re.escape(entry) + r"\b", normalized):
+            key = (entry, "word")
+            if key not in seen:
+                seen.add(key)
+                matches.append({"entry": entry, "pack": pack, "kind": "word"})
+    # Fuzzy pass, per token, single-word entries longer than 4 chars
+    # only. An allowlisted token never fuzzy-matches anything.
+    matched_entries = {m["entry"] for m in matches}
+    tokens = [t for t in re.findall(r"\w+", normalized, flags=re.UNICODE) if t]
+    for token in tokens:
+        if token in allow:
+            continue
+        for entry, pack, _lang in pack_entries:
+            if " " in entry or len(entry) <= 4:
+                continue
+            if _blocked(entry) or entry in matched_entries:
+                continue
+            if abs(len(entry) - len(token)) > 2:
+                continue
+            if _multiset_shared(token, entry) < max(len(token), len(entry)) - 2:
+                continue
+            if _levenshtein_lte(token, entry, 2) <= 2:
+                matched_entries.add(entry)
+                matches.append({"entry": entry, "pack": pack, "kind": "fuzzy"})
+    return matches
+
+
+def filterbot_unfilter_preview(cfg, word) -> list:
+    """Entries that unfiltering `word` would remove: the word itself
+    (if it is an entry) plus every entry containing it as a token
+    (e.g. 'fuck' also removes 'fuck off' and 'fuck you')."""
+    word = (word or "").strip().lower()
+    if not word:
+        return []
+    removed = []
+    for entry, _pack, _lang in _filterbot_pack_entries(cfg):
+        if entry == word or word in entry.split(" "):
+            if entry not in removed:
+                removed.append(entry)
+    return removed
+
+
+def filterbot_unfilter_apply(cfg, word) -> tuple:
+    """Remove the previewed entries from matching and remember them
+    under cfg['removed'][word] so refilter can restore exactly those.
+    Returns (removed_entries,)."""
+    word = (word or "").strip().lower()
+    removed = filterbot_unfilter_preview(cfg, word)
+    unfiltered = cfg.setdefault("unfiltered", [])
+    if word and word not in [str(w).lower() for w in unfiltered]:
+        unfiltered.append(word)
+    cfg.setdefault("removed", {})[word] = removed
+    return (removed,)
+
+
+def filterbot_refilter(cfg, word) -> list:
+    """Restore exactly the entries unfilter removed for `word`."""
+    word = (word or "").strip().lower()
+    removed = (cfg.get("removed") or {}).pop(word, None)
+    if word in [str(w).lower() for w in (cfg.get("unfiltered") or [])]:
+        cfg["unfiltered"] = [w for w in cfg["unfiltered"]
+                             if str(w).lower() != word]
+    return removed or []
+
+
+STRIKE_ACTIONS = ["warn", "timeout_10m", "timeout_1h", "kick", "ban"]
+
+
+def filterbot_strike_count(cfg, user_id) -> int:
+    return int((cfg.get("strikes") or {}).get(str(user_id), 0))
+
+
+def filterbot_strike_action(cfg, user_id, severe=False) -> str:
+    """Record one more strike for the user and return the action for
+    their new count: 1st warn, 2nd 10m timeout, 3rd 1h timeout, 4th
+    kick, 5th+ ban. severe=True jumps straight to ban."""
+    strikes = cfg.setdefault("strikes", {})
+    key = str(user_id)
+    strikes[key] = int(strikes.get(key, 0)) + 1
+    if severe:
+        return "ban"
+    return STRIKE_ACTIONS[min(strikes[key], len(STRIKE_ACTIONS)) - 1]
+
+
+def filterbot_add_language(cfg, name) -> tuple:
+    """Enable one filterbot language. Returns (ok, message)."""
+    key = automod_language_key(name)
+    if key is None:
+        return False, (f"Unknown language — pick one of: "
+                       + ", ".join(label for label, _s, _p in AUTOMOD_LANGUAGES.values()) + ".")
+    langs = cfg.get("languages")
+    if not isinstance(langs, list):
+        langs = list(AUTOMOD_LANGUAGES)
+        cfg["languages"] = langs
+    if key in langs:
+        return False, f"{AUTOMOD_LANGUAGES[key][0]} is already on."
+    langs.append(key)
+    cfg["languages"] = langs
+    return True, f"{AUTOMOD_LANGUAGES[key][0]} is on now."
+
+
+def filterbot_remove_language(cfg, name) -> tuple:
+    """Disable one filterbot language. The last one can't go — the
+    language rules need at least one. The instant pack stays on
+    regardless. Returns (ok, message)."""
+    key = automod_language_key(name)
+    if key is None:
+        return False, (f"Unknown language — pick one of: "
+                       + ", ".join(label for label, _s, _p in AUTOMOD_LANGUAGES.values()) + ".")
+    langs = cfg.get("languages")
+    if not isinstance(langs, list):
+        langs = list(AUTOMOD_LANGUAGES)
+        cfg["languages"] = langs
+    if key not in langs:
+        return False, f"{AUTOMOD_LANGUAGES[key][0]} is already off."
+    if len(langs) == 1:
+        return False, "Can't turn off the last language."
+    langs.remove(key)
+    cfg["languages"] = langs
+    return True, f"{AUTOMOD_LANGUAGES[key][0]} is off now."
+
+
+def filterbot_state(state: dict) -> dict:
+    """Return state['filterbot'], migrating/merging defaults in place.
+    Separate from Discord AutoMod (automod_state) — this is the
+    in-bot filter. All 12 languages on by default."""
+    cfg = state.get("filterbot")
+    if not isinstance(cfg, dict):
+        cfg = {}
+        state["filterbot"] = cfg
+    cfg.setdefault("enabled", True)
+    langs = cfg.get("languages")
+    if not isinstance(langs, list):
+        langs = list(AUTOMOD_LANGUAGES)
+    langs = [l for l in langs if l in AUTOMOD_LANGUAGES]
+    if not langs:
+        langs = list(AUTOMOD_LANGUAGES)
+    cfg["languages"] = langs
+    cfg.setdefault("dry_run", False)
+    allow = cfg.get("allowlist")
+    if not isinstance(allow, list):
+        allow = []
+    seen = []
+    for word in allow:
+        word = str(word).strip().lower()
+        if word and word not in seen:
+            seen.append(word)
+    cfg["allowlist"] = seen[:AUTOMOD_ALLOWLIST_LIMIT]
+    if not cfg.get("allow_seeded"):
+        # First time this guild's filterbot state loads: seed the
+        # default allowlist once. A word removed later stays removed.
+        for word in AUTOMOD_DEFAULT_ALLOWLIST:
+            if word not in cfg["allowlist"]:
+                cfg["allowlist"].append(word)
+        cfg["allow_seeded"] = True
+    if not isinstance(cfg.get("unfiltered"), list):
+        cfg["unfiltered"] = []
+    if not isinstance(cfg.get("removed"), dict):
+        cfg["removed"] = {}
+    if not isinstance(cfg.get("strikes"), dict):
+        cfg["strikes"] = {}
+    if not isinstance(cfg.get("pending_unfilter"), dict):
+        cfg["pending_unfilter"] = {}
+    return cfg
+
+
+# ----------------------------------------------------------- stripstaff -----
+# Inactivity-based staff cleanup: staff who go quiet get a warning
+# after inactive_days, then lose their staff roles after a further
+# grace_days. Removed roles are saved so they can be restored.
+
+def stripstaff_state(state: dict) -> dict:
+    """Return state['stripstaff'], migrating/merging defaults in place."""
+    cfg = state.get("stripstaff")
+    if not isinstance(cfg, dict):
+        cfg = {}
+        state["stripstaff"] = cfg
+    cfg.setdefault("enabled", True)
+    cfg.setdefault("inactive_days", 30)
+    cfg.setdefault("grace_days", 7)
+    for key in ("staff_roles", "whitelist_roles", "whitelist_users"):
+        vals = cfg.get(key)
+        if not isinstance(vals, list):
+            vals = []
+        cfg[key] = [int(v) for v in vals]
+    for key in ("activity", "warned", "saved_roles"):
+        if not isinstance(cfg.get(key), dict):
+            cfg[key] = {}
+    return cfg
+
+
+def record_activity(cfg, user_id, now) -> None:
+    """Mark a user active now (ISO). Clears any pending warning —
+    they're back."""
+    now_dt = now if isinstance(now, datetime) else _parse_iso_timestamp(now)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    cfg.setdefault("activity", {})[str(user_id)] = now_dt.isoformat()
+    warned = cfg.get("warned")
+    if isinstance(warned, dict):
+        warned.pop(str(user_id), None)
+
+
+def last_activity(cfg, user_id):
+    """ISO timestamp of the user's last tracked activity, or None."""
+    return (cfg.get("activity") or {}).get(str(user_id))
+
+
+def stripstaff_due(cfg, user_id, now) -> str:
+    """'ok' | 'warn' | 'strip' for a user at `now`. Warn after
+    inactive_days with no activity, strip after inactive_days +
+    grace_days. Never-tracked users are 'ok' — no data, no action."""
+    last = _parse_iso_timestamp(last_activity(cfg, user_id))
+    if last is None:
+        return "ok"
+    now_dt = now if isinstance(now, datetime) else _parse_iso_timestamp(now)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    inactive = int(cfg.get("inactive_days", 30))
+    grace = int(cfg.get("grace_days", 7))
+    delta = now_dt - last
+    if delta >= timedelta(days=inactive + grace):
+        return "strip"
+    if delta >= timedelta(days=inactive):
+        return "warn"
+    return "ok"
+
+
+def stripstaff_should_warn(cfg, user_id, now) -> bool:
+    """True when the user is due a warning and hasn't had one yet."""
+    if stripstaff_due(cfg, user_id, now) != "warn":
+        return False
+    return str(user_id) not in (cfg.get("warned") or {})
+
+
+def stripstaff_mark_warned(cfg, user_id, now) -> None:
+    now_dt = now if isinstance(now, datetime) else _parse_iso_timestamp(now)
+    if now_dt is None:
+        now_dt = datetime.now(timezone.utc)
+    cfg.setdefault("warned", {})[str(user_id)] = now_dt.isoformat()
+
+
+def stripstaff_roles_to_remove(member_role_ids, staff_roles, whitelist_role_ids) -> list:
+    """Staff-tier roles the member has, minus whitelisted roles."""
+    staff = {int(r) for r in (staff_roles or [])}
+    wl = {int(r) for r in (whitelist_role_ids or [])}
+    return [int(r) for r in (member_role_ids or [])
+            if int(r) in staff and int(r) not in wl]
+
+
 def default_state() -> dict:
     return {
         "icons": [],            # [{"name": str, "file": str}]
@@ -2221,6 +2812,43 @@ def default_state() -> dict:
             "languages": list(AUTOMOD_LANGUAGES),  # enabled language keys
             "allowlist": list(AUTOMOD_DEFAULT_ALLOWLIST),  # words that never trigger the filter
             "allow_seeded": True,                 # default allowlist already applied
+        },
+        # Role guard: revert dangerous permission grants, log mass
+        # role changes by one actor.
+        "roleguard": {
+            "enabled": True,
+            "snapshot": {},           # {str(role_id): permission bitfield}
+            "whitelist_roles": [],    # role ids exempt from the guard
+            "whitelist_users": [],    # user ids exempt from the guard
+            "mass_window_seconds": 60,
+            "mass_threshold": 5,      # changes by one actor in the window
+            "recent": [],             # recent role-change events
+        },
+        # In-bot word filter (separate from Discord AutoMod): delete +
+        # strike, with its own languages / allowlist / unfilter state.
+        "filterbot": {
+            "enabled": True,
+            "languages": list(AUTOMOD_LANGUAGES),
+            "dry_run": False,         # on = log only, never delete/strike
+            "allowlist": list(AUTOMOD_DEFAULT_ALLOWLIST),
+            "allow_seeded": True,
+            "unfiltered": [],         # words removed from matching
+            "removed": {},            # {word: [entries removed for it]}
+            "strikes": {},            # {str(user_id): count}
+            "pending_unfilter": {},   # {word, at} awaiting confirm
+        },
+        # Inactivity staff cleanup: warn after inactive_days, strip
+        # staff roles after inactive_days + grace_days (saved to restore).
+        "stripstaff": {
+            "enabled": True,
+            "inactive_days": 30,
+            "grace_days": 7,
+            "staff_roles": [],        # staff-tier role ids
+            "whitelist_roles": [],    # roles never stripped
+            "whitelist_users": [],    # users never warned/stripped
+            "activity": {},           # {str(user_id): ISO last activity}
+            "warned": {},             # {str(user_id): ISO warning sent}
+            "saved_roles": {},        # {str(user_id): [role ids removed]}
         },
         "announce_channel_id": None,  # where network posts go, or None
         # Custom join DMs
@@ -4444,6 +5072,13 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         await _maybe_send_waiting_welcome_dm(before, after)
     except Exception:
         pass
+    # Role guard: record role grants/removals per actor (mass-change
+    # detection). Own try/except, placed before the welcome-DM early
+    # returns below so it always runs — it never touches the DM logic.
+    try:
+        await _roleguard_record_member_update(before, after)
+    except Exception:
+        pass
     guild = after.guild
     state = load_state(guild.id)
     dm = dm_state(state)
@@ -4482,6 +5117,233 @@ async def on_member_update(before: discord.Member, after: discord.Member):
                   f"<@{after.id}> gained role **{rname}** — DM queued.", actor=after)
 
 
+# ------------------------------------------------- role guard: engine -----
+# Best-effort audit-log lookups + the two role-guard event handlers.
+# Everything here is wrapped so a missing permission (e.g. no View
+# Audit Log) never crashes an event.
+
+async def _audit_actor_id(guild, action, target_id):
+    """Best-effort: who last did `action` to `target_id`, from the
+    audit log. Returns a user id or None — never raises."""
+    try:
+        async for entry in guild.audit_logs(limit=5, action=action):
+            target = getattr(entry, "target", None)
+            if target is not None and int(getattr(target, "id", -1)) == int(target_id):
+                user = getattr(entry, "user", None)
+                if user is not None:
+                    return int(user.id)
+    except Exception:
+        pass
+    return None
+
+
+async def _roleguard_record_member_update(before, after):
+    """Record one member's role grants/removals for the role guard's
+    mass-change detection. Actor from the audit log (best-effort);
+    nothing happens when the actor can't be determined, and
+    whitelisted actors are never recorded."""
+    guild = after.guild
+    before_ids = {int(r.id) for r in getattr(before, "roles", [])}
+    after_ids = {int(r.id) for r in getattr(after, "roles", [])}
+    added = sorted(after_ids - before_ids)
+    removed = sorted(before_ids - after_ids)
+    if not added and not removed:
+        return
+    state = load_state(guild.id)
+    cfg = roleguard_state(state)
+    if not cfg.get("enabled"):
+        return
+    actor_id = await _audit_actor_id(
+        guild, discord.AuditLogAction.member_role_update, after.id)
+    if actor_id is None:
+        return
+    actor_member = guild.get_member(actor_id)
+    actor_roles = [r.id for r in actor_member.roles] if actor_member else []
+    if roleguard_whitelisted(cfg, actor_id, actor_roles):
+        return
+    alert, count = record_role_change(
+        cfg, actor_id, after.id, added, removed, datetime.now(timezone.utc))
+    save_state(guild.id, state)
+    if alert:
+        await send_log(guild, state, "Role guard: mass role changes",
+                       f"<@{actor_id}> made {count} role change(s) in the last "
+                       f"{cfg.get('mass_window_seconds', 60)}s — latest: <@{after.id}>.",
+                       actor=actor_member, channel_id=state.get("log_channel_id"))
+
+
+@client.event
+async def on_guild_role_update(before: discord.Role, after: discord.Role):
+    """Role guard: a dangerous permission added to a role by someone
+    not whitelisted is reverted (if the bot can manage the role) and
+    logged; if the role sits above the bot, a warning is logged
+    instead. The snapshot always updates. Never crashes."""
+    guild = after.guild
+    try:
+        state = load_state(guild.id)
+    except Exception:
+        return
+    cfg = roleguard_state(state)
+    try:
+        diffs = role_permission_diff(cfg.get("snapshot") or {}, guild.roles)
+        mine = [d for d in diffs
+                if d["role_id"] == int(after.id) and d["dangerous_added"]]
+        if cfg.get("enabled") and mine:
+            diff = mine[0]
+            actor_id = await _audit_actor_id(
+                guild, discord.AuditLogAction.role_update, after.id)
+            actor_roles = []
+            if actor_id is not None:
+                actor_member = guild.get_member(actor_id)
+                if actor_member is not None:
+                    actor_roles = [r.id for r in actor_member.roles]
+            if not (actor_id is not None
+                    and roleguard_whitelisted(cfg, actor_id, actor_roles)):
+                bot_top = (guild.me.top_role.position
+                           if getattr(guild, "me", None) is not None else 0)
+                if bot_can_manage_role(after.position, bot_top):
+                    try:
+                        await after.edit(
+                            permissions=before.permissions,
+                            reason="Role guard: reverted dangerous permission change")
+                        await send_log(guild, state, "Role guard: reverted",
+                                       f"Role **{after.name}** gained a dangerous permission "
+                                       f"({', '.join(diff['dangerous_added'])}) — reverted to "
+                                       "its previous permissions.",
+                                       channel_id=state.get("log_channel_id"))
+                    except discord.DiscordException:
+                        pass
+                else:
+                    await send_log(guild, state,
+                                   "Role guard: role above bot — cannot revert",
+                                   f"Role **{after.name}** gained a dangerous permission "
+                                   f"({', '.join(diff['dangerous_added'])}) but sits above the "
+                                   "bot's top role, so it can't be reverted — move the bot's "
+                                   "role higher.",
+                                   channel_id=state.get("log_channel_id"))
+    except Exception:
+        pass
+    try:
+        cfg["snapshot"] = snapshot_role_permissions(guild.roles)
+        save_state(guild.id, state)
+    except Exception:
+        pass
+
+
+@client.event
+async def on_voice_state_update(member, before, after):
+    """Stripstaff: joining a voice channel counts as activity."""
+    if member.bot:
+        return
+    if after.channel is None or before.channel is not None:
+        return
+    try:
+        guild = member.guild
+        state = load_state(guild.id)
+        cfg = stripstaff_state(state)
+        if not cfg.get("enabled"):
+            return
+        record_activity(cfg, member.id, datetime.now(timezone.utc))
+        save_state(guild.id, state)
+    except Exception:
+        pass
+
+
+# -------------------------------------------------- filterbot: engine -----
+# Runs in on_message before command dispatch. Prefix commands are
+# skipped — `,filterbot test` has to be able to contain a filtered
+# word. Never raises, never logs message contents.
+
+async def _filterbot_apply_strike(guild, state, message, action, count, packs):
+    """Carry out one strike action (timeout / kick / ban) and log it.
+    Warn needs no action — the DM sent by the caller is the warning.
+    Best-effort."""
+    member = message.author
+    detail = ""
+    try:
+        if action == "timeout_10m":
+            await member.timeout(timedelta(minutes=10), reason="Filter strike")
+            detail = "timed out for 10 minutes"
+        elif action == "timeout_1h":
+            await member.timeout(timedelta(hours=1), reason="Filter strike")
+            detail = "timed out for 1 hour"
+        elif action == "kick":
+            await member.kick(reason="Filter strike")
+            detail = "kicked"
+        elif action == "ban":
+            await guild.ban(member, reason="Filter strike")
+            detail = "banned"
+    except discord.DiscordException:
+        detail = f"{action.replace('_', ' ')} failed (missing permission?)"
+    except Exception:
+        detail = f"{action.replace('_', ' ')} failed"
+    if action == "warn":
+        detail = "warned"
+    await send_log(guild, state, "Filter strike",
+                   f"<@{member.id}> — strike {count}: {detail} "
+                   f"(matched: {', '.join(packs)}).",
+                   actor=member, channel_id=state.get("log_channel_id"))
+
+
+async def _filterbot_check_message(message: discord.Message):
+    """In-bot filter: delete + strike on a match, log-only on dry run.
+    Applies to everyone except the bot itself — no staff exemption.
+    Never raises."""
+    if message.content.startswith(","):
+        return
+    guild = message.guild
+    state = load_state(guild.id)
+    cfg = filterbot_state(state)
+    if not cfg.get("enabled"):
+        return
+    matches = filterbot_match(message.content, cfg)
+    if not matches:
+        return
+    packs = sorted({m["pack"] for m in matches})
+    severe = any(m["pack"] == "instant" for m in matches)
+    if cfg.get("dry_run"):
+        await send_log(guild, state, "Filter dry run",
+                       f"<@{message.author.id}>'s message in {message.channel.mention} "
+                       f"would have been removed — matched: {', '.join(packs)} "
+                       f"({len(matches)} entr{'y' if len(matches) == 1 else 'ies'}).",
+                       actor=message.author, channel_id=state.get("log_channel_id"))
+        return
+    try:
+        await message.delete()
+    except discord.DiscordException:
+        pass
+    action = filterbot_strike_action(cfg, message.author.id, severe=severe)
+    save_state(guild.id, state)
+    count = filterbot_strike_count(cfg, message.author.id)
+    # DM the author a short reason (best-effort — closed DMs are fine).
+    try:
+        await _dm_user_best_effort(message.author, rnk_warning(
+            "Message removed",
+            f"Your message in **{guild.name}** was removed — it matched the "
+            f"server filter ({', '.join(packs)}). Strike {count}: "
+            f"{action.replace('_', ' ')}.",
+            user=message.author))
+    except Exception:
+        pass
+    await _filterbot_apply_strike(guild, state, message, action, count, packs)
+
+
+def _stripstaff_track_message(message):
+    """Record message activity for stripstaff. Saves at most once per
+    10 minutes per user, so a busy channel doesn't rewrite the state
+    file on every message."""
+    guild = message.guild
+    state = load_state(guild.id)
+    cfg = stripstaff_state(state)
+    if not cfg.get("enabled"):
+        return
+    now = datetime.now(timezone.utc)
+    last = _parse_iso_timestamp(last_activity(cfg, message.author.id))
+    if last is not None and (now - last) < timedelta(minutes=10):
+        return
+    record_activity(cfg, message.author.id, now)
+    save_state(guild.id, state)
+
+
 @client.event
 async def on_guild_role_delete(role: discord.Role):
     """If a DM-eligible role is deleted, remove it from config and
@@ -4503,9 +5365,21 @@ async def on_guild_role_delete(role: discord.Role):
 
 @client.event
 async def on_message(message: discord.Message):
-    """Prefix commands (',') — Bot needs this to dispatch them."""
+    """Prefix commands (',') — Bot needs this to dispatch them.
+    The in-bot filter and the stripstaff activity tracker run first
+    (guild messages only, bots skipped); neither blocks command
+    dispatch for clean messages."""
     if message.author.bot:
         return
+    if message.guild is not None:
+        try:
+            await _filterbot_check_message(message)
+        except Exception:
+            pass
+        try:
+            _stripstaff_track_message(message)
+        except Exception:
+            pass
     await client.process_commands(message)
 
 
@@ -7178,6 +8052,543 @@ async def filter_allow_prefix(ctx: commands.Context, *, text: str = ""):
     await _prefix_reply(ctx, embed=rnk_success("Allowlist updated", msg, user=ctx.author))
 
 
+# ------------------------------------------------- prefix: roleguard ------
+# Bot owner + server owner only (global prefix check + per-command
+# check, same as ,automod /,filter). No slash commands.
+
+def _parse_mention_id(text: str):
+    """int id from a mention (<@&123>, <@123>, <@!123>) or a bare id, or None."""
+    if not text:
+        return None
+    digits = re.sub(r"\D", "", str(text))
+    return int(digits) if digits else None
+
+
+def _whitelist_text_action(cfg, text, guild, group_name):
+    """Parse `,roleguard whitelist ...` / `,stripstaff whitelist ...`
+    text: 'role @role' | 'user @user' | 'remove role @role' |
+    'remove user @user' | 'list'. Mutates cfg's whitelist_roles /
+    whitelist_users. Returns (ok, message, listed)."""
+    usage = (f"`,{group_name} whitelist role @role` • `,{group_name} whitelist user @user` • "
+             f"`,{group_name} whitelist remove role @role` • "
+             f"`,{group_name} whitelist remove user @user` • `,{group_name} whitelist list`")
+    parts = (text or "").strip().split()
+    if not parts:
+        return False, f"Usage: {usage}", False
+    if parts[0].lower() == "list":
+        roles = [guild.get_role(rid) for rid in cfg.get("whitelist_roles", [])]
+        role_names = [f"@{r.name}" for r in roles if r is not None]
+        users = [guild.get_member(uid) for uid in cfg.get("whitelist_users", [])]
+        user_names = [f"@{u.display_name}" for u in users if u is not None]
+        lines = ["Roles: " + (", ".join(role_names) if role_names else "none"),
+                 "Users: " + (", ".join(user_names) if user_names else "none")]
+        return True, "\n".join(lines), True
+    remove = parts[0].lower() == "remove"
+    rest = parts[1:] if remove else parts
+    if len(rest) != 2 or rest[0].lower() not in ("role", "user"):
+        return False, f"Usage: {usage}", False
+    kind, target = rest[0].lower(), rest[1]
+    tid = _parse_mention_id(target)
+    if tid is None:
+        return False, "Couldn't read that — mention a role or a user.", False
+    key = "whitelist_roles" if kind == "role" else "whitelist_users"
+    current = [int(v) for v in cfg.get(key, [])]
+    if remove:
+        if tid not in current:
+            return False, f"That {kind} isn't whitelisted.", False
+        cfg[key] = [v for v in current if v != tid]
+        return True, f"Removed that {kind} from the whitelist.", False
+    if tid in current:
+        return False, f"That {kind} is already whitelisted.", False
+    current.append(tid)
+    cfg[key] = current
+    return True, f"Whitelisted that {kind}.", False
+
+
+@client.group(name="roleguard", invoke_without_command=True)
+async def roleguard_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "roleguard",
+        "Usage: `,roleguard status` • `,roleguard snapshot` • "
+        "`,roleguard whitelist role @role` • `,roleguard whitelist user @user` • "
+        "`,roleguard whitelist remove role @role` • "
+        "`,roleguard whitelist remove user @user` • `,roleguard whitelist list`",
+        user=ctx.author))
+
+
+@roleguard_prefix.command(name="status")
+@_prefix_dm_admin()
+async def roleguard_status_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = roleguard_state(state)
+    lines = [
+        f"Enabled: {'yes' if cfg['enabled'] else 'no'}",
+        f"Snapshot: {len(cfg['snapshot'])} role(s)",
+        f"Whitelist: {len(cfg['whitelist_roles'])} role(s), "
+        f"{len(cfg['whitelist_users'])} user(s)",
+        f"Mass-change alert: {cfg['mass_threshold']} change(s) in "
+        f"{cfg['mass_window_seconds']}s",
+        f"Recent changes tracked: {len(cfg['recent'])}",
+    ]
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Role guard", "\n".join(lines), user=ctx.author))
+
+
+@roleguard_prefix.command(name="snapshot")
+@_prefix_dm_admin()
+async def roleguard_snapshot_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = roleguard_state(state)
+    cfg["snapshot"] = snapshot_role_permissions(ctx.guild.roles)
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Snapshot saved", f"{len(cfg['snapshot'])} role(s) snapshotted.",
+        user=ctx.author))
+
+
+@roleguard_prefix.command(name="whitelist")
+@_prefix_dm_admin()
+async def roleguard_whitelist_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = roleguard_state(state)
+    ok, msg, listed = _whitelist_text_action(cfg, text, ctx.guild, "roleguard")
+    if not ok:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Whitelist not changed", msg, user=ctx.author))
+        return
+    save_state(ctx.guild.id, state)
+    title = "Whitelist" if listed else "Whitelist updated"
+    await _prefix_reply(ctx, embed=rnk_success(title, msg, user=ctx.author))
+
+
+# -------------------------------------------------- prefix: filterbot -----
+# In-bot word filter — separate from Discord AutoMod (`,filter` is the
+# AutoMod allowlist and is untouched). Bot owner + server owner only,
+# prefix-only, no slash commands.
+
+@client.group(name="filterbot", invoke_without_command=True)
+async def filterbot_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "filterbot",
+        "Usage: `,filterbot status` • `,filterbot on|off` • `,filterbot dryrun on|off` • "
+        "`,filterbot languages` • `,filterbot language add|remove <language>` • "
+        "`,filterbot test <text>` • `,filterbot unfilter <word>` • "
+        "`,filterbot unfilter confirm` • `,filterbot refilter <word>` • "
+        "`,filterbot strikes [@user]`",
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="status")
+@_prefix_dm_admin()
+async def filterbot_status_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
+    lines = [
+        f"Enabled: {'yes' if cfg['enabled'] else 'no'}",
+        f"Dry run: {'on — matches are logged only' if cfg['dry_run'] else 'off'}",
+        f"Languages on ({len(labels)}/12): " + ", ".join(labels),
+        f"Unfiltered words: {len(cfg['unfiltered'])}",
+        f"Strikes recorded: {sum(int(v) for v in cfg['strikes'].values())} "
+        f"across {len(cfg['strikes'])} user(s)",
+    ]
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Filterbot", "\n".join(lines), user=ctx.author))
+
+
+@filterbot_prefix.command(name="on")
+@_prefix_dm_admin()
+async def filterbot_on_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    cfg["enabled"] = True
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Filterbot on", "Messages matching the filter are deleted + struck.",
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="off")
+@_prefix_dm_admin()
+async def filterbot_off_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    cfg["enabled"] = False
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Filterbot off", "Messages are no longer filtered in-bot.",
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="dryrun")
+@_prefix_dm_admin()
+async def filterbot_dryrun_prefix(ctx: commands.Context, mode: str = ""):
+    if mode.lower() not in ("on", "off"):
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,filterbot dryrun on|off` — on = log matches, never delete or strike.",
+            user=ctx.author))
+        return
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    cfg["dry_run"] = mode.lower() == "on"
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Dry run " + mode.lower(),
+        "Matches are logged only, nothing is deleted or struck."
+        if cfg["dry_run"] else "Matches are deleted and struck again.",
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="languages")
+@_prefix_dm_admin()
+async def filterbot_languages_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    on = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
+    off = [label for key, (label, _s, _p) in AUTOMOD_LANGUAGES.items()
+           if key not in cfg["languages"]]
+    desc = "On: " + ", ".join(on)
+    if off:
+        desc += "\nOff: " + ", ".join(off)
+    desc += "\nInstant pack: always on."
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Filter languages", desc, user=ctx.author))
+
+
+@filterbot_prefix.command(name="language")
+@_prefix_dm_admin()
+async def filterbot_language_prefix(ctx: commands.Context, action: str = None, *, language: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    if action is None or action.lower() not in ("add", "remove") or not language.strip():
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,filterbot language add|remove <language>` — e.g. `,filterbot language remove French`.",
+            user=ctx.author))
+        return
+    if action.lower() == "add":
+        ok, msg = filterbot_add_language(cfg, language)
+    else:
+        ok, msg = filterbot_remove_language(cfg, language)
+    if not ok:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Language not changed", msg, user=ctx.author))
+        return
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success("Language updated", msg, user=ctx.author))
+
+
+@filterbot_prefix.command(name="test")
+@_prefix_dm_admin()
+async def filterbot_test_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    if not text.strip():
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,filterbot test <text>` — reports what would match, takes no action.",
+            user=ctx.author))
+        return
+    matches = filterbot_match(text, cfg)
+    if not matches:
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Filter test", "No match — nothing would happen.", user=ctx.author))
+        return
+    # Category labels only — the matched word itself is never echoed.
+    lines = [f"matched: {m['pack']} pack, entry length {len(m['entry'])}, kind: {m['kind']}"
+             for m in matches]
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Filter test",
+        f"{len(matches)} match(es) — no action taken:\n" + "\n".join(lines),
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="unfilter")
+@_prefix_dm_admin()
+async def filterbot_unfilter_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    parts = (text or "").strip().split()
+    word = parts[0].lower() if parts else ""
+    if word == "confirm":
+        pending = cfg.get("pending_unfilter") or {}
+        pword = pending.get("word")
+        if not pword:
+            await _prefix_reply(ctx, embed=rnk_error(
+                "Nothing to confirm",
+                "Run `,filterbot unfilter <word>` first — it shows a preview to confirm.",
+                user=ctx.author))
+            return
+        at = _parse_iso_timestamp(pending.get("at"))
+        if at is None or (datetime.now(timezone.utc) - at) > timedelta(minutes=10):
+            cfg["pending_unfilter"] = {}
+            save_state(ctx.guild.id, state)
+            await _prefix_reply(ctx, embed=rnk_error(
+                "Confirmation expired",
+                "That preview is over 10 minutes old — run `,filterbot unfilter <word>` again.",
+                user=ctx.author))
+            return
+        removed, = filterbot_unfilter_apply(cfg, pword)
+        cfg["pending_unfilter"] = {}
+        save_state(ctx.guild.id, state)
+        await send_log(ctx.guild, state, "Filter unfilter",
+                       f"`{pword}` unfiltered — {len(removed)} entr"
+                       f"{'y' if len(removed) == 1 else 'ies'} removed from matching.",
+                       actor=ctx.author, channel_id=state.get("log_channel_id"))
+        await _prefix_reply(ctx, embed=rnk_success(
+            "Unfiltered",
+            f"`{pword}` is unfiltered — {len(removed)} entries removed from matching. "
+            f"Restore with `,filterbot refilter {pword}`.",
+            user=ctx.author))
+        return
+    if not word:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,filterbot unfilter <word>` — then `,filterbot unfilter confirm` within 10 minutes.",
+            user=ctx.author))
+        return
+    preview = filterbot_unfilter_preview(cfg, word)
+    if not preview:
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Unfilter", f"No filter entries for `{word}` — nothing to remove.",
+            user=ctx.author))
+        return
+    cfg["pending_unfilter"] = {"word": word,
+                               "at": datetime.now(timezone.utc).isoformat()}
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_warning(
+        "Unfilter preview",
+        f"Unfiltering `{word}` would remove {len(preview)} entries from matching. "
+        "Run `,filterbot unfilter confirm` within 10 minutes to apply it.",
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="refilter")
+@_prefix_dm_admin()
+async def filterbot_refilter_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    parts = (text or "").strip().split()
+    word = parts[0].lower() if parts else ""
+    if not word:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Usage", "`,filterbot refilter <word>` — restores exactly what unfilter removed.",
+            user=ctx.author))
+        return
+    restored = filterbot_refilter(cfg, word)
+    if not restored:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Nothing to restore", f"`{word}` has no stored unfilter.",
+            user=ctx.author))
+        return
+    save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Filter refilter",
+                   f"`{word}` is filtered again — {len(restored)} entr"
+                   f"{'y' if len(restored) == 1 else 'ies'} restored.",
+                   actor=ctx.author, channel_id=state.get("log_channel_id"))
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Refiltered",
+        f"`{word}` is filtered again — {len(restored)} entries restored.",
+        user=ctx.author))
+
+
+@filterbot_prefix.command(name="strikes")
+@_prefix_dm_admin()
+async def filterbot_strikes_prefix(ctx: commands.Context, user: discord.Member = None):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    if user is not None:
+        count = filterbot_strike_count(cfg, user.id)
+        nxt = STRIKE_ACTIONS[min(count, len(STRIKE_ACTIONS) - 1)]
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Strikes",
+            f"<@{user.id}>: {count} strike(s). Next strike: {nxt.replace('_', ' ')}.",
+            user=ctx.author))
+        return
+    strikes = cfg.get("strikes") or {}
+    if not strikes:
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Strikes", "No strikes recorded.", user=ctx.author))
+        return
+    top = sorted(strikes.items(), key=lambda kv: -int(kv[1]))[:10]
+    lines = [f"<@{uid}>: {count} strike(s)" for uid, count in top]
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Strikes", "\n".join(lines), user=ctx.author))
+
+
+# ------------------------------------------------ prefix: stripstaff -----
+# Inactivity staff cleanup. Bot owner + server owner only, prefix-only,
+# no slash commands.
+
+@client.group(name="stripstaff", invoke_without_command=True)
+async def stripstaff_prefix(ctx: commands.Context):
+    await _prefix_reply(ctx, embed=rnk_info(
+        "stripstaff",
+        "Usage: `,stripstaff status` • `,stripstaff setstaff @role` • "
+        "`,stripstaff removestaff @role` • `,stripstaff whitelist role @role` • "
+        "`,stripstaff whitelist user @user` • `,stripstaff whitelist remove role @role` • "
+        "`,stripstaff whitelist remove user @user` • `,stripstaff whitelist list` • "
+        "`,stripstaff strip @user` • `,stripstaff restore @user` • `,stripstaff activity [@user]`",
+        user=ctx.author))
+
+
+@stripstaff_prefix.command(name="status")
+@_prefix_dm_admin()
+async def stripstaff_status_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    lines = [
+        f"Enabled: {'yes' if cfg['enabled'] else 'no'}",
+        f"Warn after: {cfg['inactive_days']} inactive days, "
+        f"strip after {cfg['inactive_days'] + cfg['grace_days']} days",
+        f"Staff roles: {len(cfg['staff_roles'])}",
+        f"Whitelist: {len(cfg['whitelist_roles'])} role(s), "
+        f"{len(cfg['whitelist_users'])} user(s)",
+        f"Activity tracked: {len(cfg['activity'])} user(s), "
+        f"warned: {len(cfg['warned'])}, saved role sets: {len(cfg['saved_roles'])}",
+    ]
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Stripstaff", "\n".join(lines), user=ctx.author))
+
+
+@stripstaff_prefix.command(name="setstaff")
+@_prefix_dm_admin()
+async def stripstaff_setstaff_prefix(ctx: commands.Context, role: discord.Role):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    if int(role.id) in [int(r) for r in cfg["staff_roles"]]:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Already a staff role", f"**{role.name}** is already a staff-tier role.",
+            user=ctx.author))
+        return
+    cfg["staff_roles"].append(int(role.id))
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Staff role added",
+        f"**{role.name}** is now a staff-tier role — holders inactive for "
+        f"{cfg['inactive_days']} days get warned, then stripped after "
+        f"{cfg['inactive_days'] + cfg['grace_days']} days.",
+        user=ctx.author))
+
+
+@stripstaff_prefix.command(name="removestaff")
+@_prefix_dm_admin()
+async def stripstaff_removestaff_prefix(ctx: commands.Context, role: discord.Role):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    if int(role.id) not in [int(r) for r in cfg["staff_roles"]]:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Not a staff role", f"**{role.name}** isn't a staff-tier role.",
+            user=ctx.author))
+        return
+    cfg["staff_roles"] = [r for r in cfg["staff_roles"] if int(r) != int(role.id)]
+    save_state(ctx.guild.id, state)
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Staff role removed", f"**{role.name}** is no longer a staff-tier role.",
+        user=ctx.author))
+
+
+@stripstaff_prefix.command(name="whitelist")
+@_prefix_dm_admin()
+async def stripstaff_whitelist_prefix(ctx: commands.Context, *, text: str = ""):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    ok, msg, listed = _whitelist_text_action(cfg, text, ctx.guild, "stripstaff")
+    if not ok:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Whitelist not changed", msg, user=ctx.author))
+        return
+    save_state(ctx.guild.id, state)
+    title = "Whitelist" if listed else "Whitelist updated"
+    await _prefix_reply(ctx, embed=rnk_success(title, msg, user=ctx.author))
+
+
+@stripstaff_prefix.command(name="strip")
+@_prefix_dm_admin()
+async def stripstaff_strip_prefix(ctx: commands.Context, user: discord.Member):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    to_remove = stripstaff_roles_to_remove(
+        [r.id for r in user.roles], cfg["staff_roles"], cfg["whitelist_roles"])
+    if not to_remove:
+        await _prefix_reply(ctx, embed=rnk_status(
+            "Stripstaff", f"<@{user.id}> has no removable staff roles.",
+            user=ctx.author))
+        return
+    roles = [ctx.guild.get_role(rid) for rid in to_remove]
+    roles = [r for r in roles if r is not None]
+    try:
+        if roles:
+            await user.remove_roles(*roles, reason="Stripstaff: manual strip")
+    except discord.DiscordException:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Couldn't remove roles",
+            "Missing Manage Roles, or the roles sit above the bot.",
+            user=ctx.author))
+        return
+    cfg.setdefault("saved_roles", {})[str(user.id)] = to_remove
+    save_state(ctx.guild.id, state)
+    names = ", ".join(f"**{r.name}**" for r in roles) or "staff roles"
+    await send_log(ctx.guild, state, "Stripstaff: staff roles removed",
+                   f"<@{user.id}> stripped now — removed {names} (saved, "
+                   "restore with `,stripstaff restore`).",
+                   actor=ctx.author, channel_id=state.get("log_channel_id"))
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Staff roles removed",
+        f"Removed {names} from <@{user.id}> (saved — restore with "
+        "`,stripstaff restore`).",
+        user=ctx.author))
+
+
+@stripstaff_prefix.command(name="restore")
+@_prefix_dm_admin()
+async def stripstaff_restore_prefix(ctx: commands.Context, user: discord.Member):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    saved = (cfg.get("saved_roles") or {}).get(str(user.id))
+    if not saved:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Nothing to restore", f"No saved roles for <@{user.id}>.",
+            user=ctx.author))
+        return
+    roles = [ctx.guild.get_role(rid) for rid in saved]
+    roles = [r for r in roles if r is not None]
+    try:
+        if roles:
+            await user.add_roles(*roles, reason="Stripstaff: restore")
+    except discord.DiscordException:
+        await _prefix_reply(ctx, embed=rnk_error(
+            "Couldn't restore roles",
+            "Missing Manage Roles, or the roles sit above the bot.",
+            user=ctx.author))
+        return
+    cfg["saved_roles"].pop(str(user.id), None)
+    save_state(ctx.guild.id, state)
+    names = ", ".join(f"**{r.name}**" for r in roles) or "saved roles"
+    await send_log(ctx.guild, state, "Stripstaff: staff roles restored",
+                   f"<@{user.id}> got back {names}.",
+                   actor=ctx.author, channel_id=state.get("log_channel_id"))
+    await _prefix_reply(ctx, embed=rnk_success(
+        "Staff roles restored", f"Gave <@{user.id}> back {names}.",
+        user=ctx.author))
+
+
+@stripstaff_prefix.command(name="activity")
+@_prefix_dm_admin()
+async def stripstaff_activity_prefix(ctx: commands.Context, user: discord.Member = None):
+    state = load_state(ctx.guild.id)
+    cfg = stripstaff_state(state)
+    target = user or ctx.author
+    last = last_activity(cfg, target.id)
+    now = datetime.now(timezone.utc)
+    if last is None:
+        desc = f"<@{target.id}>: never tracked."
+    else:
+        dt = _parse_iso_timestamp(last)
+        days = (now - dt).days if dt is not None else "?"
+        desc = (f"<@{target.id}>: last active {last} ({days} day(s) ago) — "
+                f"status: {stripstaff_due(cfg, target.id, now)}.")
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Activity", desc, user=ctx.author))
+
+
 # ------------------------------------------------- mass DM / broadcast ----
 # Bot owner OR server owner only. Slow by design: batches of 10, 60s
 # between batches, ~2s between sends inside a batch. Mass DMs are
@@ -7907,6 +9318,80 @@ async def _wait_until_ready():
     await client.wait_until_ready()
 
 
+@tasks.loop(hours=24)
+async def stripstaff_loop():
+    """Daily: warn staff inactive for inactive_days, strip staff roles
+    (saved for restore) after inactive_days + grace_days. Best-effort
+    per guild/member — one failure never stops the loop."""
+    now = datetime.now(timezone.utc)
+    for guild in list(client.guilds):
+        try:
+            state = load_state(guild.id)
+            cfg = stripstaff_state(state)
+            if not cfg.get("enabled") or not cfg.get("staff_roles"):
+                continue
+            changed = False
+            staff_ids = [int(s) for s in cfg["staff_roles"]]
+            wl_users = [int(u) for u in cfg.get("whitelist_users", [])]
+            for member in list(guild.members):
+                if member.bot:
+                    continue
+                member_role_ids = [int(r.id) for r in getattr(member, "roles", [])]
+                if not any(r in staff_ids for r in member_role_ids):
+                    continue
+                if int(member.id) in wl_users:
+                    continue
+                due = stripstaff_due(cfg, member.id, now)
+                if due == "warn" and stripstaff_should_warn(cfg, member.id, now):
+                    stripstaff_mark_warned(cfg, member.id, now)
+                    changed = True
+                    try:
+                        await member.send(embed=rnk_warning(
+                            "Still there?",
+                            f"You haven't been active in **{guild.name}** for "
+                            f"{cfg.get('inactive_days', 30)} days — your staff roles "
+                            f"will be removed in {cfg.get('grace_days', 7)} days if "
+                            "you stay inactive.",
+                            user=member))
+                    except Exception:
+                        pass
+                    await send_log(guild, state, "Stripstaff: inactivity warning",
+                                   f"<@{member.id}> has been inactive for "
+                                   f"{cfg.get('inactive_days', 30)} days — warned, "
+                                   f"roles removed in {cfg.get('grace_days', 7)} days "
+                                   "if they stay inactive.",
+                                   actor=member, channel_id=state.get("log_channel_id"))
+                elif due == "strip":
+                    to_remove = stripstaff_roles_to_remove(
+                        member_role_ids, cfg["staff_roles"], cfg["whitelist_roles"])
+                    if to_remove:
+                        roles = [guild.get_role(rid) for rid in to_remove]
+                        roles = [r for r in roles if r is not None]
+                        try:
+                            if roles:
+                                await member.remove_roles(*roles, reason="Stripstaff: inactive")
+                        except discord.DiscordException:
+                            pass
+                        cfg.setdefault("saved_roles", {})[str(member.id)] = to_remove
+                        cfg.get("warned", {}).pop(str(member.id), None)
+                        changed = True
+                        names = ", ".join(f"**{r.name}**" for r in roles) or "staff roles"
+                        await send_log(guild, state, "Stripstaff: staff roles removed",
+                                       f"<@{member.id}> was inactive for "
+                                       f"{cfg.get('inactive_days', 30) + cfg.get('grace_days', 7)} days — "
+                                       f"removed {names} (saved, restore with `,stripstaff restore`).",
+                                       actor=member, channel_id=state.get("log_channel_id"))
+            if changed:
+                save_state(guild.id, state)
+        except Exception as e:
+            log.warning("Guild %s: stripstaff loop failed (%s)", guild.id, e)
+
+
+@stripstaff_loop.before_loop
+async def _wait_until_ready_stripstaff():
+    await client.wait_until_ready()
+
+
 @client.event
 async def on_ready():
     log.info("Logged in as %s (%s)", client.user, client.user.id)
@@ -7927,6 +9412,8 @@ async def on_ready():
             log.warning("Guild %s: hiding slash commands failed (%s)", guild.id, e)
     if not rotation_loop.is_running():
         rotation_loop.start()
+    if not stripstaff_loop.is_running():
+        stripstaff_loop.start()
     global _dm_worker_started
     if not _dm_worker_started:
         _dm_worker_started = True
