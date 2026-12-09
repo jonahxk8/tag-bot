@@ -4822,10 +4822,10 @@ def test_filterbot_custom_allowlist_never_matches():
 
 def test_filterbot_match_is_pure_no_side_effects():
     cfg = _filterbot_cfg()
-    before = dict(cfg["strikes"])
+    assert "strikes" not in cfg
     matches = bot.filterbot_match("fuck you", cfg)
     assert matches
-    assert cfg["strikes"] == before  # matching alone strikes nobody
+    assert "strikes" not in cfg  # matching records nothing
     assert cfg["dry_run"] is False
     cfg["dry_run"] = True
     assert bot.filterbot_state({"filterbot": cfg})["dry_run"] is True
@@ -4894,36 +4894,104 @@ def test_filterbot_state_migration_bad_languages():
     assert cfg["allowlist"] == list(bot.AUTOMOD_DEFAULT_ALLOWLIST)
 
 
-# ------------------------------------------------------- filterbot: strikes -
+# ------------------------------------------- filterbot: block + log only --
 
-def test_strikes_escalate():
+def test_filterbot_has_no_strike_system():
+    # The strike helpers are gone entirely — no escalation, no counts.
+    assert not hasattr(bot, "filterbot_strike_action")
+    assert not hasattr(bot, "filterbot_strike_count")
+    assert not hasattr(bot, "STRIKE_ACTIONS")
+    assert not hasattr(bot, "_filterbot_apply_strike")
     cfg = _filterbot_cfg()
-    actions = [bot.filterbot_strike_action(cfg, 111) for _ in range(5)]
-    assert actions == ["warn", "timeout_10m", "timeout_1h", "kick", "ban"]
+    assert "strikes" not in cfg
 
 
-def test_strikes_stay_at_ban():
-    cfg = _filterbot_cfg()
-    for _ in range(5):
-        bot.filterbot_strike_action(cfg, 111)
-    assert bot.filterbot_strike_action(cfg, 111) == "ban"
-    assert bot.filterbot_strike_count(cfg, 111) == 6
+def test_filterbot_state_drops_old_strikes():
+    # Old saves carrying a strikes map get it cleaned out on load.
+    cfg = bot.filterbot_state({"filterbot": {"strikes": {"111": 3}}})
+    assert "strikes" not in cfg
 
 
-def test_strikes_severe_jumps_to_ban():
-    cfg = _filterbot_cfg()
-    assert bot.filterbot_strike_action(cfg, 222, severe=True) == "ban"
-    assert bot.filterbot_strike_count(cfg, 222) == 1
+def _fake_filterbot_message(content, guild_id=999):
+    import types
+
+    deleted = []
+
+    async def _delete():
+        deleted.append(True)
+
+    async def _forbidden_send(*args, **kwargs):
+        raise AssertionError("filter must never DM the author")
+
+    async def _forbidden_timeout(*args, **kwargs):
+        raise AssertionError("filter must never time out the author")
+
+    async def _forbidden_kick(*args, **kwargs):
+        raise AssertionError("filter must never kick the author")
+
+    author = types.SimpleNamespace(
+        id=111, send=_forbidden_send, timeout=_forbidden_timeout,
+        kick=_forbidden_kick)
+    channel = types.SimpleNamespace(mention="#general")
+    guild = types.SimpleNamespace(id=guild_id, name="Test Server")
+    message = types.SimpleNamespace(
+        content=content, guild=guild, author=author, channel=channel,
+        delete=_delete)
+    return message, deleted
 
 
-def test_strikes_counts_per_user_independent():
-    cfg = _filterbot_cfg()
-    bot.filterbot_strike_action(cfg, 111)
-    bot.filterbot_strike_action(cfg, 111)
-    bot.filterbot_strike_action(cfg, 333)
-    assert bot.filterbot_strike_count(cfg, 111) == 2
-    assert bot.filterbot_strike_count(cfg, 333) == 1
-    assert bot.filterbot_strike_count(cfg, 999) == 0
+def test_filterbot_match_deletes_and_logs_only(monkeypatch, tmp_path):
+    import asyncio
+    import types
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    calls = _record_send_log(monkeypatch)
+    message, deleted = _fake_filterbot_message("fuck you")
+    asyncio.run(bot._filterbot_check_message(message))
+    assert deleted == [True]
+    assert len(calls) == 1
+    assert calls[0][0][2] == "Filter match"
+    assert "strike" not in calls[0][0][3].lower()
+    # No strike state was written for the author.
+    assert "strikes" not in bot.filterbot_state(bot.load_state(999))
+
+
+def test_filterbot_instant_match_also_only_deletes_and_logs(monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    calls = _record_send_log(monkeypatch)
+    # "free nitro" is an instant-pack (scam) match — it used to jump
+    # straight to ban. Now it is block + log like everything else.
+    message, deleted = _fake_filterbot_message("free nitro")
+    asyncio.run(bot._filterbot_check_message(message))
+    assert deleted == [True]
+    assert len(calls) == 1
+    assert calls[0][0][2] == "Filter match"
+    assert "strikes" not in bot.filterbot_state(bot.load_state(999))
+
+
+def test_filterbot_no_match_deletes_nothing_and_logs_nothing(monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    calls = _record_send_log(monkeypatch)
+    message, deleted = _fake_filterbot_message("hello everyone")
+    asyncio.run(bot._filterbot_check_message(message))
+    assert deleted == []
+    assert calls == []
+
+
+def test_filterbot_dry_run_logs_only(monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.load_state(999)
+    cfg = bot.filterbot_state(state)
+    cfg["dry_run"] = True
+    bot.save_state(999, state)
+    calls = _record_send_log(monkeypatch)
+    message, deleted = _fake_filterbot_message("fuck you")
+    asyncio.run(bot._filterbot_check_message(message))
+    assert deleted == []
+    assert len(calls) == 1
+    assert calls[0][0][2] == "Filter dry run"
 
 
 # ---------------------------------------------------------- stripstaff -----
@@ -5022,7 +5090,7 @@ def test_default_state_has_new_module_keys():
     assert state["filterbot"]["languages"] == list(bot.AUTOMOD_LANGUAGES)
     assert state["filterbot"]["unfiltered"] == []
     assert state["filterbot"]["removed"] == {}
-    assert state["filterbot"]["strikes"] == {}
+    assert "strikes" not in state["filterbot"]
     assert state["stripstaff"]["enabled"] is True
     assert state["stripstaff"]["inactive_days"] == 30
     assert state["stripstaff"]["grace_days"] == 7
@@ -5062,7 +5130,7 @@ def test_new_prefix_groups_registered():
     expected = {
         "roleguard": {"status", "snapshot", "whitelist"},
         "filterbot": {"status", "on", "off", "dryrun", "languages", "language",
-                      "test", "unfilter", "refilter", "strikes"},
+                      "test", "unfilter", "refilter"},
         "stripstaff": {"status", "setstaff", "removestaff", "whitelist",
                        "strip", "restore", "activity"},
     }

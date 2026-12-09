@@ -2326,8 +2326,9 @@ def record_role_change(cfg, actor_id, member_id, added_role_ids, removed_role_id
 
 # ------------------------------------------------------------ filterbot -----
 # In-bot word filter — separate from Discord's AutoMod rules (see
-# automod_state): 🪄 itself deletes the message and strikes the
-# author. Normalizes lookalikes / leetspeak / separators / repeated
+# automod_state): 🪄 itself deletes the message and logs it. No
+# strikes, no DM, no punishment — block + log only. Normalizes
+# lookalikes / leetspeak / separators / repeated
 # letters first, then matches word packs built from the same language
 # lists AutoMod uses (by reference, never duplicated here).
 
@@ -2593,25 +2594,6 @@ def filterbot_refilter(cfg, word) -> list:
     return removed or []
 
 
-STRIKE_ACTIONS = ["warn", "timeout_10m", "timeout_1h", "kick", "ban"]
-
-
-def filterbot_strike_count(cfg, user_id) -> int:
-    return int((cfg.get("strikes") or {}).get(str(user_id), 0))
-
-
-def filterbot_strike_action(cfg, user_id, severe=False) -> str:
-    """Record one more strike for the user and return the action for
-    their new count: 1st warn, 2nd 10m timeout, 3rd 1h timeout, 4th
-    kick, 5th+ ban. severe=True jumps straight to ban."""
-    strikes = cfg.setdefault("strikes", {})
-    key = str(user_id)
-    strikes[key] = int(strikes.get(key, 0)) + 1
-    if severe:
-        return "ban"
-    return STRIKE_ACTIONS[min(strikes[key], len(STRIKE_ACTIONS)) - 1]
-
-
 def filterbot_add_language(cfg, name) -> tuple:
     """Enable one filterbot language. Returns (ok, message)."""
     key = automod_language_key(name)
@@ -2687,8 +2669,9 @@ def filterbot_state(state: dict) -> dict:
         cfg["unfiltered"] = []
     if not isinstance(cfg.get("removed"), dict):
         cfg["removed"] = {}
-    if not isinstance(cfg.get("strikes"), dict):
-        cfg["strikes"] = {}
+    # Old saves may still carry a "strikes" map from before strikes
+    # were removed — drop it; the filter no longer records strikes.
+    cfg.pop("strikes", None)
     if not isinstance(cfg.get("pending_unfilter"), dict):
         cfg["pending_unfilter"] = {}
     return cfg
@@ -2825,16 +2808,16 @@ def default_state() -> dict:
             "recent": [],             # recent role-change events
         },
         # In-bot word filter (separate from Discord AutoMod): delete +
-        # strike, with its own languages / allowlist / unfilter state.
+        # log only — no strikes, no DM, no punishment — with its own
+        # languages / allowlist / unfilter state.
         "filterbot": {
             "enabled": True,
             "languages": list(AUTOMOD_LANGUAGES),
-            "dry_run": False,         # on = log only, never delete/strike
+            "dry_run": False,         # on = log only, never delete
             "allowlist": list(AUTOMOD_DEFAULT_ALLOWLIST),
             "allow_seeded": True,
             "unfiltered": [],         # words removed from matching
             "removed": {},            # {word: [entries removed for it]}
-            "strikes": {},            # {str(user_id): count}
             "pending_unfilter": {},   # {word, at} awaiting confirm
         },
         # Inactivity staff cleanup: warn after inactive_days, strip
@@ -5253,41 +5236,11 @@ async def on_voice_state_update(member, before, after):
 # skipped — `,filterbot test` has to be able to contain a filtered
 # word. Never raises, never logs message contents.
 
-async def _filterbot_apply_strike(guild, state, message, action, count, packs):
-    """Carry out one strike action (timeout / kick / ban) and log it.
-    Warn needs no action — the DM sent by the caller is the warning.
-    Best-effort."""
-    member = message.author
-    detail = ""
-    try:
-        if action == "timeout_10m":
-            await member.timeout(timedelta(minutes=10), reason="Filter strike")
-            detail = "timed out for 10 minutes"
-        elif action == "timeout_1h":
-            await member.timeout(timedelta(hours=1), reason="Filter strike")
-            detail = "timed out for 1 hour"
-        elif action == "kick":
-            await member.kick(reason="Filter strike")
-            detail = "kicked"
-        elif action == "ban":
-            await guild.ban(member, reason="Filter strike")
-            detail = "banned"
-    except discord.DiscordException:
-        detail = f"{action.replace('_', ' ')} failed (missing permission?)"
-    except Exception:
-        detail = f"{action.replace('_', ' ')} failed"
-    if action == "warn":
-        detail = "warned"
-    await send_log(guild, state, "Filter strike",
-                   f"<@{member.id}> — strike {count}: {detail} "
-                   f"(matched: {', '.join(packs)}).",
-                   actor=member, channel_id=state.get("log_channel_id"))
-
-
 async def _filterbot_check_message(message: discord.Message):
-    """In-bot filter: delete + strike on a match, log-only on dry run.
-    Applies to everyone except the bot itself — no staff exemption.
-    Never raises."""
+    """In-bot filter: delete + log on a match, log-only on dry run.
+    No strikes, no DM, no timeout/kick/ban — block + log only, even
+    for instant-pack matches. Applies to everyone except the bot
+    itself — no staff exemption. Never raises."""
     if message.content.startswith(","):
         return
     guild = message.guild
@@ -5299,7 +5252,6 @@ async def _filterbot_check_message(message: discord.Message):
     if not matches:
         return
     packs = sorted({m["pack"] for m in matches})
-    severe = any(m["pack"] == "instant" for m in matches)
     if cfg.get("dry_run"):
         await send_log(guild, state, "Filter dry run",
                        f"<@{message.author.id}>'s message in {message.channel.mention} "
@@ -5311,20 +5263,11 @@ async def _filterbot_check_message(message: discord.Message):
         await message.delete()
     except discord.DiscordException:
         pass
-    action = filterbot_strike_action(cfg, message.author.id, severe=severe)
-    save_state(guild.id, state)
-    count = filterbot_strike_count(cfg, message.author.id)
-    # DM the author a short reason (best-effort — closed DMs are fine).
-    try:
-        await _dm_user_best_effort(message.author, rnk_warning(
-            "Message removed",
-            f"Your message in **{guild.name}** was removed — it matched the "
-            f"server filter ({', '.join(packs)}). Strike {count}: "
-            f"{action.replace('_', ' ')}.",
-            user=message.author))
-    except Exception:
-        pass
-    await _filterbot_apply_strike(guild, state, message, action, count, packs)
+    await send_log(guild, state, "Filter match",
+                   f"<@{message.author.id}>'s message in {message.channel.mention} "
+                   f"was removed — matched: {', '.join(packs)} "
+                   f"({len(matches)} entr{'y' if len(matches) == 1 else 'ies'}).",
+                   actor=message.author, channel_id=state.get("log_channel_id"))
 
 
 def _stripstaff_track_message(message):
@@ -8173,8 +8116,7 @@ async def filterbot_prefix(ctx: commands.Context):
         "Usage: `,filterbot status` • `,filterbot on|off` • `,filterbot dryrun on|off` • "
         "`,filterbot languages` • `,filterbot language add|remove <language>` • "
         "`,filterbot test <text>` • `,filterbot unfilter <word>` • "
-        "`,filterbot unfilter confirm` • `,filterbot refilter <word>` • "
-        "`,filterbot strikes [@user]`",
+        "`,filterbot unfilter confirm` • `,filterbot refilter <word>`",
         user=ctx.author))
 
 
@@ -8186,11 +8128,10 @@ async def filterbot_status_prefix(ctx: commands.Context):
     labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
     lines = [
         f"Enabled: {'yes' if cfg['enabled'] else 'no'}",
+        "Action: delete the message and log it — no strikes, no DM, no punishment",
         f"Dry run: {'on — matches are logged only' if cfg['dry_run'] else 'off'}",
         f"Languages on ({len(labels)}/12): " + ", ".join(labels),
         f"Unfiltered words: {len(cfg['unfiltered'])}",
-        f"Strikes recorded: {sum(int(v) for v in cfg['strikes'].values())} "
-        f"across {len(cfg['strikes'])} user(s)",
     ]
     await _prefix_reply(ctx, embed=rnk_status(
         "Filterbot", "\n".join(lines), user=ctx.author))
@@ -8204,7 +8145,7 @@ async def filterbot_on_prefix(ctx: commands.Context):
     cfg["enabled"] = True
     save_state(ctx.guild.id, state)
     await _prefix_reply(ctx, embed=rnk_success(
-        "Filterbot on", "Messages matching the filter are deleted + struck.",
+        "Filterbot on", "Messages matching the filter are deleted and logged.",
         user=ctx.author))
 
 
@@ -8225,7 +8166,7 @@ async def filterbot_off_prefix(ctx: commands.Context):
 async def filterbot_dryrun_prefix(ctx: commands.Context, mode: str = ""):
     if mode.lower() not in ("on", "off"):
         await _prefix_reply(ctx, embed=rnk_error(
-            "Usage", "`,filterbot dryrun on|off` — on = log matches, never delete or strike.",
+            "Usage", "`,filterbot dryrun on|off` — on = log matches, never delete.",
             user=ctx.author))
         return
     state = load_state(ctx.guild.id)
@@ -8234,8 +8175,8 @@ async def filterbot_dryrun_prefix(ctx: commands.Context, mode: str = ""):
     save_state(ctx.guild.id, state)
     await _prefix_reply(ctx, embed=rnk_success(
         "Dry run " + mode.lower(),
-        "Matches are logged only, nothing is deleted or struck."
-        if cfg["dry_run"] else "Matches are deleted and struck again.",
+        "Matches are logged only, nothing is deleted."
+        if cfg["dry_run"] else "Matches are deleted and logged again.",
         user=ctx.author))
 
 
@@ -8387,30 +8328,6 @@ async def filterbot_refilter_prefix(ctx: commands.Context, *, text: str = ""):
         "Refiltered",
         f"`{word}` is filtered again — {len(restored)} entries restored.",
         user=ctx.author))
-
-
-@filterbot_prefix.command(name="strikes")
-@_prefix_dm_admin()
-async def filterbot_strikes_prefix(ctx: commands.Context, user: discord.Member = None):
-    state = load_state(ctx.guild.id)
-    cfg = filterbot_state(state)
-    if user is not None:
-        count = filterbot_strike_count(cfg, user.id)
-        nxt = STRIKE_ACTIONS[min(count, len(STRIKE_ACTIONS) - 1)]
-        await _prefix_reply(ctx, embed=rnk_status(
-            "Strikes",
-            f"<@{user.id}>: {count} strike(s). Next strike: {nxt.replace('_', ' ')}.",
-            user=ctx.author))
-        return
-    strikes = cfg.get("strikes") or {}
-    if not strikes:
-        await _prefix_reply(ctx, embed=rnk_status(
-            "Strikes", "No strikes recorded.", user=ctx.author))
-        return
-    top = sorted(strikes.items(), key=lambda kv: -int(kv[1]))[:10]
-    lines = [f"<@{uid}>: {count} strike(s)" for uid, count in top]
-    await _prefix_reply(ctx, embed=rnk_status(
-        "Strikes", "\n".join(lines), user=ctx.author))
 
 
 # ------------------------------------------------ prefix: stripstaff -----
