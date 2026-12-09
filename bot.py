@@ -2632,6 +2632,29 @@ def filterbot_remove_language(cfg, name) -> tuple:
     return True, f"{AUTOMOD_LANGUAGES[key][0]} is off now."
 
 
+def filterbot_config_text(cfg) -> str:
+    """One clean config view for `,filterbot config` (and `status`).
+    Pure — no side effects. Category labels and counts only."""
+    labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
+    entries = _filterbot_pack_entries(cfg)
+    active = [e for e in entries
+              if e[0] not in {str(w).lower() for w in (cfg.get("allowlist") or [])}
+              and e[0] not in {str(w).lower() for w in (cfg.get("unfiltered") or [])}]
+    lines = [
+        f"Filter: {'on' if cfg['enabled'] else 'off'}",
+        ("Action: delete the message and log it — no strikes, no DM, no punishment"
+         if cfg["enabled"] else "Action: off — nothing is deleted or logged"),
+        f"Dry run: {'on — matches are logged only' if cfg['dry_run'] else 'off'}",
+        f"Languages on ({len(labels)}/12): " + ", ".join(labels),
+        f"Word packs: {len(active)} entries matching "
+        f"({len(entries)} total, instant pack always on)",
+        f"Allowlist: {len(cfg['allowlist'])} word(s)",
+        f"Unfiltered words: {len(cfg['unfiltered'])}",
+        "Turn off with `,filterbot off` • back on with `,filterbot on`",
+    ]
+    return "\n".join(lines)
+
+
 def filterbot_state(state: dict) -> dict:
     """Return state['filterbot'], migrating/merging defaults in place.
     Separate from Discord AutoMod (automod_state) — this is the
@@ -8113,11 +8136,20 @@ async def roleguard_whitelist_prefix(ctx: commands.Context, *, text: str = ""):
 async def filterbot_prefix(ctx: commands.Context):
     await _prefix_reply(ctx, embed=rnk_info(
         "filterbot",
-        "Usage: `,filterbot status` • `,filterbot on|off` • `,filterbot dryrun on|off` • "
+        "Usage: `,filterbot config` • `,filterbot on|off` • `,filterbot dryrun on|off` • "
         "`,filterbot languages` • `,filterbot language add|remove <language>` • "
         "`,filterbot test <text>` • `,filterbot unfilter <word>` • "
         "`,filterbot unfilter confirm` • `,filterbot refilter <word>`",
         user=ctx.author))
+
+
+@filterbot_prefix.command(name="config")
+@_prefix_dm_admin()
+async def filterbot_config_prefix(ctx: commands.Context):
+    state = load_state(ctx.guild.id)
+    cfg = filterbot_state(state)
+    await _prefix_reply(ctx, embed=rnk_status(
+        "Filterbot config", filterbot_config_text(cfg), user=ctx.author))
 
 
 @filterbot_prefix.command(name="status")
@@ -8125,16 +8157,8 @@ async def filterbot_prefix(ctx: commands.Context):
 async def filterbot_status_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     cfg = filterbot_state(state)
-    labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
-    lines = [
-        f"Enabled: {'yes' if cfg['enabled'] else 'no'}",
-        "Action: delete the message and log it — no strikes, no DM, no punishment",
-        f"Dry run: {'on — matches are logged only' if cfg['dry_run'] else 'off'}",
-        f"Languages on ({len(labels)}/12): " + ", ".join(labels),
-        f"Unfiltered words: {len(cfg['unfiltered'])}",
-    ]
     await _prefix_reply(ctx, embed=rnk_status(
-        "Filterbot", "\n".join(lines), user=ctx.author))
+        "Filterbot", filterbot_config_text(cfg), user=ctx.author))
 
 
 @filterbot_prefix.command(name="on")
@@ -8144,6 +8168,9 @@ async def filterbot_on_prefix(ctx: commands.Context):
     cfg = filterbot_state(state)
     cfg["enabled"] = True
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Filterbot turned on",
+                   "The in-bot filter is on again — matches are deleted and logged.",
+                   actor=ctx.author, channel_id=state.get("log_channel_id"))
     await _prefix_reply(ctx, embed=rnk_success(
         "Filterbot on", "Messages matching the filter are deleted and logged.",
         user=ctx.author))
@@ -8156,6 +8183,9 @@ async def filterbot_off_prefix(ctx: commands.Context):
     cfg = filterbot_state(state)
     cfg["enabled"] = False
     save_state(ctx.guild.id, state)
+    await send_log(ctx.guild, state, "Filterbot turned off",
+                   "The in-bot filter is off — nothing is deleted or logged.",
+                   actor=ctx.author, channel_id=state.get("log_channel_id"))
     await _prefix_reply(ctx, embed=rnk_success(
         "Filterbot off", "Messages are no longer filtered in-bot.",
         user=ctx.author))

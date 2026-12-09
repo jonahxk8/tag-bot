@@ -4994,6 +4994,81 @@ def test_filterbot_dry_run_logs_only(monkeypatch, tmp_path):
     assert calls[0][0][2] == "Filter dry run"
 
 
+# ------------------------------------------------------ filterbot: config --
+
+def test_filterbot_config_text_default():
+    text = bot.filterbot_config_text(_filterbot_cfg())
+    assert "Filter: on" in text
+    assert "delete the message and log it" in text
+    assert "Dry run: off" in text
+    assert "Languages on (12/12)" in text
+    assert "Word packs:" in text
+    assert "Allowlist:" in text
+    assert "Unfiltered words: 0" in text
+    assert ",filterbot off" in text
+
+
+def test_filterbot_config_text_off_state():
+    cfg = _filterbot_cfg()
+    cfg["enabled"] = False
+    text = bot.filterbot_config_text(cfg)
+    assert "Filter: off" in text
+    assert "nothing is deleted or logged" in text
+
+
+def test_filterbot_off_disables_delete_and_log(monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.load_state(999)
+    cfg = bot.filterbot_state(state)
+    cfg["enabled"] = False
+    bot.save_state(999, state)
+    calls = _record_send_log(monkeypatch)
+    message, deleted = _fake_filterbot_message("fuck you")
+    asyncio.run(bot._filterbot_check_message(message))
+    assert deleted == []
+    assert calls == []
+
+
+def test_filterbot_on_restores_with_settings_intact(monkeypatch, tmp_path):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.load_state(999)
+    cfg = bot.filterbot_state(state)
+    cfg["enabled"] = False
+    cfg["dry_run"] = True
+    cfg["languages"] = ["en"]
+    cfg["unfiltered"] = ["fuck"]
+    bot.save_state(999, state)
+    # Back on — settings survive the round trip, filter works again
+    # (dry run, so it logs only and deletes nothing).
+    state = bot.load_state(999)
+    cfg = bot.filterbot_state(state)
+    cfg["enabled"] = True
+    bot.save_state(999, state)
+    reloaded = bot.filterbot_state(bot.load_state(999))
+    assert reloaded["enabled"] is True
+    assert reloaded["dry_run"] is True
+    assert reloaded["languages"] == ["en"]
+    assert reloaded["unfiltered"] == ["fuck"]
+    calls = _record_send_log(monkeypatch)
+    message, deleted = _fake_filterbot_message("free nitro")
+    asyncio.run(bot._filterbot_check_message(message))
+    assert deleted == []
+    assert len(calls) == 1
+    assert calls[0][0][2] == "Filter dry run"
+
+
+def test_filterbot_enabled_persists_across_reload(monkeypatch, tmp_path):
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    state = bot.load_state(999)
+    bot.filterbot_state(state)["enabled"] = False
+    bot.save_state(999, state)
+    assert bot.filterbot_state(bot.load_state(999))["enabled"] is False
+    # A fresh guild still defaults to on.
+    assert bot.filterbot_state(bot.load_state(1000))["enabled"] is True
+
+
 # ---------------------------------------------------------- stripstaff -----
 
 def _stripstaff_cfg():
