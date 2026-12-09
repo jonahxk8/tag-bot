@@ -1772,6 +1772,7 @@ class _FakeWebhook:
         self.id = wid
         self.token = token
         self.sent = []
+        self.sent_kwargs = []
         self.dead = dead
         self.deleted = False
 
@@ -1779,6 +1780,7 @@ class _FakeWebhook:
         if self.dead:
             raise discord.NotFound(_FakeHTTPResponse(), "Unknown Webhook")
         self.sent.append(embed)
+        self.sent_kwargs.append(kwargs)
 
     async def delete(self):
         self.deleted = True
@@ -1789,11 +1791,13 @@ class _FakeLogChannel:
         self.id = cid
         self.mention = f"<#{cid}>"
         self.sent = []
+        self.sent_kwargs = []
         self.created = []
         self.fail_create = None  # exception to raise from create_webhook
 
     async def send(self, embed=None, **kwargs):
         self.sent.append(embed)
+        self.sent_kwargs.append(kwargs)
         return _types.SimpleNamespace(id=1)
 
     async def create_webhook(self, *, name=None, avatar=None, reason=None):
@@ -1918,6 +1922,48 @@ def test_log_webhook_creation_failure_falls_back_and_warns_once(tmp_path, monkey
     assert second == "channel"
     assert len(channel.sent) == 3  # warning NOT repeated
     assert channel.sent[2].title == "Test 2"
+
+
+def test_log_webhook_sends_are_silent(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    wh = _FakeWebhook(111, "tok_old_xyz")
+    state["log_webhooks"]["777"] = {"id": 111, "token": "tok_old_xyz"}
+    _patch_webhook_partial(monkeypatch, {(111, "tok_old_xyz"): wh})
+    result = asyncio.run(bot.send_log(guild, state, "Test", "hello", channel_id=777))
+    assert result == "webhook"
+    assert len(wh.sent_kwargs) == 1
+    assert wh.sent_kwargs[0].get("silent") is True
+
+
+def test_log_webhook_created_sends_are_silent(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    result = asyncio.run(bot.send_log(guild, state, "Test", "hello", channel_id=777))
+    assert result == "webhook"
+    assert len(channel.created[0].sent_kwargs) == 1
+    assert channel.created[0].sent_kwargs[0].get("silent") is True
+
+
+def test_log_fallback_channel_sends_are_silent(tmp_path, monkeypatch):
+    import asyncio
+    import discord
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _FakeLogChannel()
+    channel.fail_create = discord.Forbidden(_FakeHTTPResponse(), "Missing Permissions")
+    guild = _FakeLogGuild(channel)
+    state = _log_state()
+    result = asyncio.run(bot.send_log(guild, state, "Test", "hello", channel_id=777))
+    assert result == "channel"
+    assert len(channel.sent) == 2  # warning + the log itself
+    assert len(channel.sent_kwargs) == 2
+    assert all(kw.get("silent") is True for kw in channel.sent_kwargs)
 
 
 def test_log_webhook_no_channel_returns_none(tmp_path, monkeypatch):

@@ -1716,7 +1716,7 @@ async def _send_via_log_webhook(guild, state, channel, embed) -> tuple[bool, str
             webhook = None
     if webhook is not None:
         try:
-            await webhook.send(embed=embed)
+            await webhook.send(embed=embed, silent=True)
             return True, "sent"
         except discord.NotFound:
             webhook = None  # deleted in Discord — recreate below
@@ -1728,7 +1728,7 @@ async def _send_via_log_webhook(guild, state, channel, embed) -> tuple[bool, str
     if webhook is None:
         return False, "no_webhook"
     try:
-        await webhook.send(embed=embed)
+        await webhook.send(embed=embed, silent=True)
         return True, "sent"
     except discord.DiscordException:
         return False, "failed"
@@ -1746,7 +1746,9 @@ async def send_log(guild, state, title: str, description: str = "", *,
     🪄 needs Manage Webhooks there. Returns 'webhook', 'channel'
     or 'none' (no log channel set / channel gone). Never raises.
     Log entries carry who (actor), what, which server (footer) and
-    when (embed timestamp). Never log DM contents or webhook tokens."""
+    when (embed timestamp). Never log DM contents or webhook tokens.
+    Every log message is sent silent (no notification) — webhook or
+    plain channel message alike."""
     if guild is None or not channel_id:
         return "none"
     try:
@@ -1781,13 +1783,13 @@ async def send_log(guild, state, title: str, description: str = "", *,
                     f"I couldn't create a webhook in {channel.mention} — give me the "
                     "**Manage Webhooks** permission there and I'll switch logs to a "
                     "webhook (like Bleed). Until then, logs keep posting here as "
-                    "normal messages."))
+                    "normal messages."), silent=True)
             except discord.DiscordException:
                 pass
             except Exception:
                 pass
     try:
-        await channel.send(embed=embed)
+        await channel.send(embed=embed, silent=True)
         return "channel"
     except discord.DiscordException:
         return "none"
