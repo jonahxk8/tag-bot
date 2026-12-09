@@ -4061,28 +4061,46 @@ def test_network_setup_view_owner_only(tmp_path, monkeypatch):
 def test_automod_languages_all_have_terms():
     assert set(bot.AUTOMOD_LANGUAGES) == {
         "en", "ar", "es", "pt", "fr", "de", "tr", "ru", "hi", "id", "ja", "ko"}
-    for key, (label, words) in bot.AUTOMOD_LANGUAGES.items():
+    for key, (label, slurs, profanity) in bot.AUTOMOD_LANGUAGES.items():
         assert label, key
-        assert len(words) >= 10, key
-        for word in words:
+        assert len(slurs) >= 5, (key, "slurs")
+        assert len(profanity) >= 10, (key, "profanity")
+        for word in slurs + profanity:
             assert isinstance(word, str) and word.strip(), key
             assert len(word) <= bot.AUTOMOD_WORD_MAX_LEN, (key, word)
 
 
-def test_automod_combined_keywords_under_discord_limit():
+def test_automod_five_rules_defined():
+    assert list(bot.AUTOMOD_RULES) == [
+        "slurs", "profanity", "instant", "evasion", "profiles"]
+    assert bot.AUTOMOD_RULES["slurs"] == "🪄 Slurs"
+    assert bot.AUTOMOD_RULES["profanity"] == "🪄 Profanity & Disgusting Slang"
+    assert bot.AUTOMOD_RULES["instant"] == "🪄 Instant Term"
+    assert bot.AUTOMOD_RULES["evasion"] == "🪄 Evasion"
+    assert bot.AUTOMOD_RULES["profiles"] == "🪄 Profiles"
+
+
+def test_automod_each_rule_under_discord_limit():
     cfg = bot.automod_state(bot.default_state())
     assert set(cfg["languages"]) == set(bot.AUTOMOD_LANGUAGES)
-    keywords = bot.automod_keywords(cfg)
-    assert len(keywords) == len(set(keywords))  # no duplicates wasting slots
-    assert len(keywords) <= bot.AUTOMOD_KEYWORD_LIMIT
-    assert len(keywords) >= 100  # all 12 languages actually contribute
+    for key in bot.AUTOMOD_RULES:
+        keywords = bot.automod_rule_keywords(key, cfg)
+        assert len(keywords) == len(set(keywords)), key  # no duplicates
+        assert len(keywords) <= bot.AUTOMOD_KEYWORD_LIMIT, key
+        assert all(len(w) <= bot.AUTOMOD_WORD_MAX_LEN for w in keywords), key
+    # The rules actually carry weight — none of them is near-empty.
+    assert len(bot.automod_rule_keywords("slurs", cfg)) >= 100
+    assert len(bot.automod_rule_keywords("profanity", cfg)) >= 300
+    assert len(bot.automod_rule_keywords("instant", cfg)) >= 100
+    assert len(bot.automod_rule_keywords("evasion", cfg)) >= 200
+    assert len(bot.automod_rule_keywords("profiles", cfg)) >= 500
 
 
 def test_automod_slurs_covered_across_languages():
     """Slurs ARE covered in every language (researched lists) — the
     filter is meant to catch them. Sample per language, by category."""
     cfg = bot.automod_state(bot.default_state())
-    keywords = bot.automod_keywords(cfg)
+    keywords = bot.automod_rule_keywords("slurs", cfg)
     assert "faggot" in keywords and "nigger" in keywords  # en
     assert "retard" in keywords  # en, disability slur
     assert "شاذ" in keywords and "خول" in keywords  # ar
@@ -4097,21 +4115,38 @@ def test_automod_slurs_covered_across_languages():
     assert "banci" in keywords and "bencong" in keywords  # id
     assert "ニガー" in keywords and "ホモ" in keywords  # ja
     assert "짱깨" in keywords and "쪽바리" in keywords  # ko
+    # Slurs live in the Slurs rule, not the Profanity rule.
+    assert "faggot" not in bot.automod_rule_keywords("profanity", cfg)
+    assert "nigger" not in bot.automod_rule_keywords("profanity", cfg)
+
+
+def test_automod_profanity_rule_has_sexual_and_insult_terms():
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_rule_keywords("profanity", cfg)
+    for term in ("porn", "blowjob", "masturbate", "dildo", "creampie",
+                 "idiot", "dumbass", "skank", "suck my dick"):
+        assert term in keywords, term
+    assert "شرموطة" in keywords  # ar, incl. dialect slang
+    assert "sharmuta" in keywords  # ar, transliterated dialect slang
+    assert "kuss ummak" in keywords
 
 
 def test_automod_nigga_not_filtered_and_allowlisted():
     """The one exception: 'nigga' and its common variants are never
-    filtered, and the word is seeded into every guild's allowlist."""
+    filtered in ANY rule, and the word is seeded into every guild's
+    allowlist."""
     cfg = bot.automod_state(bot.default_state())
-    keywords = bot.automod_keywords(cfg)
-    for variant in ("nigga", "niggas", "niggaz", "niggah"):
-        assert variant not in keywords
+    for key in bot.AUTOMOD_RULES:
+        keywords = bot.automod_rule_keywords(key, cfg)
+        for variant in ("nigga", "niggas", "niggaz", "niggah"):
+            assert variant not in keywords, (key, variant)
     # Default seed on a fresh guild.
     assert "nigga" in cfg["allowlist"]
-    assert "nigga" in bot.automod_trigger(cfg).allow_list
+    for key in bot.AUTOMOD_RULES:
+        assert "nigga" in bot.automod_trigger_for(key, cfg).allow_list, key
     # Legacy save with an empty allowlist gets seeded once...
     legacy = {"automod": {"languages": list(bot.AUTOMOD_LANGUAGES),
-                          "allowlist": [], "rule_id": None}}
+                          "allowlist": [], "rule_ids": {}}}
     cfg2 = bot.automod_state(legacy)
     assert "nigga" in cfg2["allowlist"]
     # ...and if the admin removes it, it stays removed.
@@ -4126,34 +4161,128 @@ def test_automod_instant_term_categories_present():
     violent threats, doxxing, scam/phishing — including cross-language
     terms. Always on, whatever languages are enabled."""
     cfg = bot.automod_state(bot.default_state())
-    keywords = bot.automod_keywords(cfg)
+    keywords = bot.automod_rule_keywords("instant", cfg)
     # Child safety
     for term in ("child porn", "loli", "lolita", "jailbait",
                  "groom a minor", "grooming a minor", "児童性虐待",
-                 "幼児性愛者", "ロリータ"):
+                 "幼児性愛者", "ロリータ", "child sex", "pedophile",
+                 "pedo", "child pornography", "pornografía infantil",
+                 "kinderporno", "اغتصاب"):
         assert term in keywords, term
     # Terror / extremism
-    for term in ("isis", "al qaeda", "heil hitler", "ネオ・ナチ"):
+    for term in ("isis", "al qaeda", "heil hitler", "ネオ・ナチ",
+                 "white supremacist", "kkk", "neo nazi", "hitler",
+                 "al-shabaab", "boko haram", "taliban"):
         assert term in keywords, term
     # Violent threats
-    for term in ("shoot up school", "bomb threat", "kill all"):
+    for term in ("shoot up school", "bomb threat", "kill all",
+                 "kill yourself", "go kill yourself", "kys",
+                 "i will kill you", "mass shooting"):
         assert term in keywords, term
     # Doxxing / private info
-    for term in ("dox", "doxx", "ip logger", "address leak"):
+    for term in ("dox", "doxx", "ip logger", "address leak",
+                 "home address", "social security", "credit card number"):
         assert term in keywords, term
     # Scam / phishing
     for term in ("free nitro", "discord-verify", "discord-login",
-                 "grabify.link", "iplogger.org", "steamcommunlty"):
+                 "grabify.link", "iplogger.org", "steamcommunlty",
+                 "claim nitro", "double crypto"):
         assert term in keywords, term
     # Instant terms survive with languages turned off.
     for lang in list(cfg["languages"])[:-1]:
         bot.automod_remove_language(cfg, lang)
     assert cfg["languages"] == ["ko"]
-    assert all(t in bot.automod_keywords(cfg)
+    assert all(t in bot.automod_rule_keywords("instant", cfg)
                for t in bot.AUTOMOD_INSTANT_TERMS)
     # Caps: Discord allows 1000 keywords, 60 chars each.
     assert len(keywords) <= bot.AUTOMOD_KEYWORD_LIMIT
     assert all(len(w) <= bot.AUTOMOD_WORD_MAX_LEN for w in keywords)
+
+
+def test_automod_evasion_variants_present():
+    """Rule 4: leetspeak, spaced-out, repeated-char, misspelling,
+    wildcard and homoglyph variants of the highest-risk terms."""
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_rule_keywords("evasion", cfg)
+    # Leetspeak (base forms live in rules 1/2, not in Evasion)
+    assert "fuck" not in keywords
+    for variant in ("5h17", "817ch", "n1993r", "f49907", "c0ck"):
+        assert variant in keywords, variant
+    assert "n1993r" in keywords
+    # Spaced-out letters
+    assert "f u c k" in keywords
+    assert "n i g g e r" in keywords
+    assert "s h i t" in keywords
+    # Repeated characters
+    assert "fuuck" in keywords
+    assert "biitch" in keywords
+    # Common misspellings
+    for variant in ("fuk", "fck", "shyt", "bich", "biatch", "btch",
+                    "kunt", "fagot", "niger", "niggar", "cok", "cawk",
+                    "ashole", "dik"):
+        assert variant in keywords, variant
+    # Wildcards — Discord only supports `*`, never `?`
+    assert "fuck*" in keywords
+    assert "*nigger*" in keywords
+    assert "*faggot*" in keywords
+    assert not any("?" in w for w in keywords)
+    # Homoglyphs (Cyrillic lookalikes) of top terms
+    assert any("\u0435" in w or "\u043e" in w or "\u0441" in w
+               for w in keywords)
+    # The exception word is never an evasion target either.
+    for variant in ("nigga", "niggas", "niggaz", "niggah"):
+        assert variant not in keywords
+    # Regex patterns: 10, Rust flavor, spaced/punctuated forms.
+    assert len(bot.EVASION_REGEX_PATTERNS) == bot.AUTOMOD_REGEX_LIMIT
+    assert all(len(r) <= bot.AUTOMOD_REGEX_MAX_LEN
+               for r in bot.EVASION_REGEX_PATTERNS)
+    assert bot.EVASION_REGEX_PATTERNS[0].startswith("(?i)f")
+
+
+def test_automod_evasion_follows_language_toggles():
+    """Cross-language evasion bases only apply when their language
+    is on; English bases always apply."""
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_rule_keywords("evasion", cfg)
+    assert "puta" in keywords or "p u t a" in keywords
+    bot.automod_remove_language(cfg, "es")
+    keywords = bot.automod_rule_keywords("evasion", cfg)
+    assert "p u t a" not in keywords
+    assert "f u c k" in keywords  # English base stays
+    assert "n1993r" in keywords
+
+
+def test_automod_profile_rule_covers_instant_slurs_profanity():
+    """Rule 5: instant + slurs + profanity, prioritized so the
+    highest-risk terms survive Discord's 1000-keyword cap."""
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_rule_keywords("profiles", cfg)
+    assert len(keywords) <= bot.AUTOMOD_KEYWORD_LIMIT
+    assert all(t in keywords for t in bot.AUTOMOD_INSTANT_TERMS)
+    assert all(t in keywords for t in bot.automod_slur_keywords(cfg))
+    # Profanity is included too (as much as fits under the cap).
+    assert "porn" in keywords and "fuck" in keywords
+    # Profile trigger is the MEMBER_PROFILE type, not KEYWORD.
+    trigger = bot.automod_trigger_for("profiles", cfg)
+    assert trigger.type == discord.AutoModRuleTriggerType.member_profile
+    assert trigger.keyword_filter == keywords
+    assert trigger.allow_list == ["nigga"]
+    # Content rules stay KEYWORD type.
+    for key in ("slurs", "profanity", "instant", "evasion"):
+        assert bot.automod_trigger_for(key, cfg).type == discord.AutoModRuleTriggerType.keyword
+    # Evasion trigger carries the regex patterns; others carry none.
+    assert bot.automod_trigger_for("evasion", cfg).regex_patterns == bot.EVASION_REGEX_PATTERNS
+    assert bot.automod_trigger_for("slurs", cfg).regex_patterns in (None, [])
+
+
+def test_automod_profile_actions_block_interactions():
+    actions = bot.automod_profile_actions()
+    assert len(actions) == 1
+    assert actions[0].type == discord.AutoModRuleActionType.block_member_interactions
+    actions = bot.automod_actions()
+    assert actions[0].type == discord.AutoModRuleActionType.block_message
+    assert bot.automod_rule_event_type("profiles") == discord.AutoModRuleEventType.member_update
+    assert bot.automod_rule_event_type("slurs") == discord.AutoModRuleEventType.message_send
 
 
 def test_automod_allowlist_capped_at_discord_limit():
@@ -4212,9 +4341,9 @@ def test_automod_allowlist_add_remove_list():
 def test_automod_trigger_and_actions():
     cfg = bot.automod_state(bot.default_state())
     bot.automod_allow_add(cfg, "hell")
-    trigger = bot.automod_trigger(cfg)
+    trigger = bot.automod_trigger_for("slurs", cfg)
     assert trigger.type == discord.AutoModRuleTriggerType.keyword
-    assert trigger.keyword_filter == bot.automod_keywords(cfg)
+    assert trigger.keyword_filter == bot.automod_rule_keywords("slurs", cfg)
     assert trigger.allow_list == ["nigga", "hell"]
     actions = bot.automod_actions()
     assert len(actions) == 1
@@ -4224,10 +4353,14 @@ def test_automod_trigger_and_actions():
 def test_automod_find_rule_by_name():
     import types
     rules = [types.SimpleNamespace(name="Other Rule", id=1),
-             types.SimpleNamespace(name=bot.AUTOMOD_RULE_NAME, id=2)]
-    assert bot.find_automod_rule(rules).id == 2
-    assert bot.find_automod_rule(rules[:1]) is None
-    assert bot.find_automod_rule([]) is None
+             types.SimpleNamespace(name=bot.AUTOMOD_RULES["slurs"], id=2),
+             types.SimpleNamespace(name=bot.AUTOMOD_RULES["profiles"], id=3)]
+    assert bot.find_automod_rule(rules, bot.AUTOMOD_RULES["slurs"]).id == 2
+    assert bot.find_automod_rule(rules, bot.AUTOMOD_RULES["instant"]) is None
+    assert bot.find_automod_rule([], bot.AUTOMOD_RULES["slurs"]) is None
+    found = bot.find_automod_rules(rules)
+    assert found["slurs"].id == 2 and found["profiles"].id == 3
+    assert "instant" not in found
 
 
 def test_automod_status_lines():
@@ -4237,11 +4370,14 @@ def test_automod_status_lines():
     assert any("not set up" in line for line in lines)
     assert any("Languages on (12/12)" in line for line in lines)
     assert any("`nigga`" in line for line in lines)  # default allowlist seed
+    assert any("🪄 Slurs" in line for line in lines)
+    assert any("🪄 Profiles" in line for line in lines)
     cfg = bot.automod_state(state)
-    cfg["rule_id"] = 99
+    cfg["rule_ids"] = {key: 99 for key in bot.AUTOMOD_RULES}
     bot.automod_allow_add(cfg, "hell")
     lines = bot.automod_status_lines(types.SimpleNamespace(id=1), state)
     assert any("block message" in line for line in lines)
+    assert any("block interactions" in line for line in lines)
     assert any("`hell`" in line for line in lines)
 
 
@@ -4266,53 +4402,104 @@ class _FakeAutoModGuild:
         self.rules = list(rules or [])
         self.me = types.SimpleNamespace(
             guild_permissions=types.SimpleNamespace(manage_guild=manage_guild))
-        self.created = None
+        self.created = []
 
     async def fetch_automod_rules(self):
         return list(self.rules)
 
     async def create_automod_rule(self, **kwargs):
-        rule = _FakeAutoModRule(kwargs["name"], 777)
+        rule = _FakeAutoModRule(kwargs["name"], 777 + len(self.created))
         rule.created_with = kwargs
-        self.created = rule
+        self.created.append(rule)
         self.rules.append(rule)
         return rule
 
 
-def test_automod_sync_creates_rule_when_missing():
+def test_automod_sync_creates_five_rules_when_missing():
     import asyncio
     guild = _FakeAutoModGuild()
     state = bot.default_state()
-    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
-    assert ok and "created" in msg
-    assert guild.created is not None
-    trigger = guild.created.created_with["trigger"]
-    assert trigger.keyword_filter == bot.automod_keywords(bot.automod_state(state))
-    assert guild.created.created_with["actions"][0].type == discord.AutoModRuleActionType.block_message
-    assert guild.created.created_with["enabled"] is True
-    assert bot.automod_state(state)["rule_id"] == 777
+    ok, msg = asyncio.run(bot.sync_automod_rules(guild, state))
+    assert ok, msg
+    assert len(guild.created) == 5
+    created_by_name = {r.name: r for r in guild.created}
+    assert set(created_by_name) == set(bot.AUTOMOD_RULES.values())
+    # Content rules: message_send + KEYWORD + block message.
+    slurs = created_by_name[bot.AUTOMOD_RULES["slurs"]]
+    assert slurs.created_with["event_type"] == discord.AutoModRuleEventType.message_send
+    assert slurs.created_with["trigger"].type == discord.AutoModRuleTriggerType.keyword
+    assert slurs.created_with["trigger"].keyword_filter == bot.automod_rule_keywords("slurs", bot.automod_state(state))
+    assert slurs.created_with["actions"][0].type == discord.AutoModRuleActionType.block_message
+    assert slurs.created_with["enabled"] is True
+    # Profiles rule: member_update + MEMBER_PROFILE + block interactions.
+    prof = created_by_name[bot.AUTOMOD_RULES["profiles"]]
+    assert prof.created_with["event_type"] == discord.AutoModRuleEventType.member_update
+    assert prof.created_with["trigger"].type == discord.AutoModRuleTriggerType.member_profile
+    assert prof.created_with["actions"][0].type == discord.AutoModRuleActionType.block_member_interactions
+    # Evasion rule carries the regex patterns.
+    evasion = created_by_name[bot.AUTOMOD_RULES["evasion"]]
+    assert evasion.created_with["trigger"].regex_patterns == bot.EVASION_REGEX_PATTERNS
+    # Instant rule's trigger is language-independent.
+    instant = created_by_name[bot.AUTOMOD_RULES["instant"]]
+    assert instant.created_with["trigger"].keyword_filter == list(bot.AUTOMOD_INSTANT_TERMS)
+    # Rule IDs are stored per rule.
+    ids = bot.automod_state(state)["rule_ids"]
+    assert set(ids) == set(bot.AUTOMOD_RULES)
+    assert all(isinstance(v, int) for v in ids.values())
 
 
-def test_automod_sync_updates_existing_rule_instead_of_duplicate():
+def test_automod_sync_updates_existing_rules_instead_of_duplicate():
     import asyncio
-    existing = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 55)
-    guild = _FakeAutoModGuild(rules=[existing])
+    existing = [_FakeAutoModRule(name, 50 + i)
+                for i, name in enumerate(bot.AUTOMOD_RULES.values())]
+    guild = _FakeAutoModGuild(rules=existing)
     state = bot.default_state()
-    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    ok, msg = asyncio.run(bot.sync_automod_rules(guild, state))
     assert ok and "updated" in msg
-    assert guild.created is None  # no new rule made
-    assert existing.edited is not None
-    assert existing.edited["enabled"] is True
-    assert bot.automod_state(state)["rule_id"] == 55
+    assert guild.created == []  # no new rules made
+    assert all(r.edited is not None for r in existing)
+    assert all(r.edited["enabled"] is True for r in existing)
+    ids = bot.automod_state(state)["rule_ids"]
+    assert ids["slurs"] == 50 and ids["profiles"] == 54
+
+
+def test_automod_sync_deletes_legacy_single_rule():
+    import asyncio
+    legacy = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 9)
+    guild = _FakeAutoModGuild(rules=[legacy])
+    state = bot.default_state()
+    ok, msg = asyncio.run(bot.sync_automod_rules(guild, state))
+    assert ok, msg
+    assert legacy.deleted is True
+    assert len(guild.created) == 5  # the 4+1, not the legacy rule
+
+
+def test_automod_sync_language_change_skips_instant_rule():
+    """A language toggle re-syncs rules 1/2/4 (+ profiles, whose list
+    depends on languages) but leaves the Instant Term rule alone."""
+    import asyncio
+    existing = [_FakeAutoModRule(name, 50 + i)
+                for i, name in enumerate(bot.AUTOMOD_RULES.values())]
+    guild = _FakeAutoModGuild(rules=existing)
+    state = bot.default_state()
+    bot.automod_state(state)["rule_ids"] = {
+        key: 50 + i for i, key in enumerate(bot.AUTOMOD_RULES)}
+    ok, msg = asyncio.run(bot.sync_automod_rules(
+        guild, state, include_instant=False))
+    assert ok, msg
+    by_name = {r.name: r for r in existing}
+    assert by_name[bot.AUTOMOD_RULES["instant"]].edited is None
+    for key in ("slurs", "profanity", "evasion", "profiles"):
+        assert by_name[bot.AUTOMOD_RULES[key]].edited is not None, key
 
 
 def test_automod_sync_needs_manage_server():
     import asyncio
     guild = _FakeAutoModGuild(manage_guild=False)
     state = bot.default_state()
-    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    ok, msg = asyncio.run(bot.sync_automod_rules(guild, state))
     assert not ok and "Manage Server" in msg
-    assert guild.created is None
+    assert guild.created == []
 
 
 def test_automod_sync_forbidden_is_plain_error():
@@ -4329,30 +4516,52 @@ def test_automod_sync_forbidden_is_plain_error():
 
     guild = _ForbiddenGuild()
     state = bot.default_state()
-    ok, msg = asyncio.run(bot.sync_automod_rule(guild, state))
+    ok, msg = asyncio.run(bot.sync_automod_rules(guild, state))
     assert not ok and "Manage Server" in msg
 
 
-def test_automod_disable_deletes_rule_and_keeps_settings():
+def test_automod_disable_deletes_all_rules_and_keeps_settings():
     import asyncio
-    rule = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 55)
-    guild = _FakeAutoModGuild(rules=[rule])
+    rules = [_FakeAutoModRule(name, 50 + i)
+             for i, name in enumerate(bot.AUTOMOD_RULES.values())]
+    legacy = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 9)
+    guild = _FakeAutoModGuild(rules=rules + [legacy])
     state = bot.default_state()
-    bot.automod_state(state)["rule_id"] = 55
-    bot.automod_allow_add(bot.automod_state(state), "hell")
-    ok, msg = asyncio.run(bot.delete_automod_rule(guild, state))
+    cfg = bot.automod_state(state)
+    cfg["rule_ids"] = {key: 50 + i for i, key in enumerate(bot.AUTOMOD_RULES)}
+    bot.automod_allow_add(cfg, "hell")
+    ok, msg = asyncio.run(bot.delete_automod_rules(guild, state))
     assert ok and "deleted" in msg
-    assert rule.deleted is True
-    assert bot.automod_state(state)["rule_id"] is None
+    assert all(r.deleted is True for r in rules + [legacy])
+    assert bot.automod_state(state)["rule_ids"] == {
+        key: None for key in bot.AUTOMOD_RULES}
     assert bot.automod_state(state)["allowlist"] == ["nigga", "hell"]  # kept
+    assert bot.automod_state(state)["languages"] == list(bot.AUTOMOD_LANGUAGES)
 
 
 def test_automod_disable_with_no_rule():
     import asyncio
     guild = _FakeAutoModGuild()
     state = bot.default_state()
-    ok, msg = asyncio.run(bot.delete_automod_rule(guild, state))
+    ok, msg = asyncio.run(bot.delete_automod_rules(guild, state))
     assert not ok and "isn't set up" in msg
+
+
+def test_automod_legacy_single_rule_save_migrates():
+    """An old save with cfg['rule_id'] migrates to rule_ids and the
+    legacy rule is deleted on the next setup."""
+    import asyncio
+    legacy = _FakeAutoModRule(bot.AUTOMOD_RULE_NAME, 9)
+    guild = _FakeAutoModGuild(rules=[legacy])
+    state = bot.default_state()
+    state["automod"]["rule_id"] = 9
+    state["automod"]["rule_ids"] = {}
+    cfg = bot.automod_state(state)
+    assert cfg.get("legacy_rule_id") == 9
+    assert "rule_id" not in cfg
+    ok, msg = asyncio.run(bot.sync_automod_rules(guild, state))
+    assert ok, msg
+    assert legacy.deleted is True
 
 
 def test_automod_commands_registered():

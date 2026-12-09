@@ -1344,163 +1344,569 @@ def dm_state(state: dict) -> dict:
 
 
 # ------------------------------------------------------------- automod ------
-# Discord AutoMod, not an in-bot filter: 🪄 creates ONE custom-keyword
-# AutoMod rule ("🪄 Filter", Block Message) in the guild and keeps it
-# in sync with the enabled languages + allowlist. Discord does the
-# blocking; 🪄 only manages the rule. Needs Manage Server on the bot.
+# Discord AutoMod, not an in-bot filter: 🪄 creates FOUR custom-keyword
+# AutoMod rules plus ONE member-profile rule in the guild and keeps
+# them in sync with the enabled languages + allowlist. Discord does
+# the blocking; 🪄 only manages the rules. Needs Manage Server on the
+# bot. The 5 rules:
+#   "🪄 Slurs"            — slurs / hate terms, all 12 languages
+#   "🪄 Profanity & Disgusting Slang" — profanity, sexual / disgusting
+#       slang, insults, per-language offensive slang (deep Arabic
+#       dialect slang included)
+#   "🪄 Instant Term"    — everything that gets a server instantly
+#       terminated: child safety, terror / extremism, credible violent
+#       threats, doxxing, scam / phishing. Always on, whatever
+#       languages are enabled.
+#   "🪄 Evasion"         — advanced use: leetspeak, spaced-out letters,
+#       repeated characters, common misspellings, wildcard forms and
+#       unicode homoglyphs of the highest-risk terms, plus regex
+#       patterns for spaced / punctuated forms.
+#   "🪄 Profiles"        — the same words (instant + slurs + profanity)
+#       in member profiles: Discord only allows ONE member-profile
+#       rule per guild, so it is a single combined rule with the
+#       MEMBER_PROFILE trigger and MEMBER_UPDATE event. Its action is
+#       Block Member Interactions (a profile rule cannot block a
+#       message — there is no message to block). It fires when a
+#       member edits their profile; profiles that were already bad
+#       before the rule existed are only caught when the member next
+#       edits their profile.
 #
-# Discord limits (enforced here, not guessed): at most 1000 keywords
-# per custom-keyword rule, each keyword at most 60 characters. The
-# lists below are deliberately tight (~14 terms per language, ~170
-# total) — well under the cap, so every language can stay on at once.
+# Discord limits (enforced here, verified against Discord's Auto
+# Moderation docs and discord.py 2.7.1): at most 6 custom-keyword
+# rules per guild (we use 4), 1 member-profile rule per guild, at
+# most 1000 keywords per rule, each keyword at most 60 characters,
+# at most 10 regex patterns per rule (each at most 260 characters),
+# at most 100 allow_list entries on a KEYWORD / MEMBER_PROFILE rule.
+# Wildcards: only `*` is supported, at the start and/or end of a
+# keyword (`cat*` prefix, `*cat` suffix, `*cat*` anywhere). There
+# is NO `?` wildcard in AutoMod — none is used here. Bare keywords
+# match whole words only, case-insensitively.
+#
+# Lists below are researched from public multilingual moderation
+# lists (readme-SVG/Banned-words per-language files, LDNOOBW,
+# Spot's banned-words list, and a dialect-by-dialect Arabic
+# profanity guide: Egyptian, Levantine, Tunisian, Gulf, Moroccan)
+# — this is a blocklist for a moderation filter, nothing here is
+# aimed at anyone. Ambiguous or ordinary words were left out
+# (e.g. Turkish "am", French "bite", Portuguese "pau"/"pinto").
+# One word is deliberately NOT in any list and is allowlisted by
+# default instead (see AUTOMOD_DEFAULT_ALLOWLIST below).
 
-AUTOMOD_RULE_NAME = "🪄 Filter"
+AUTOMOD_RULE_NAME = "🪄 Filter"  # legacy single-rule name (superseded; deleted on setup)
 AUTOMOD_KEYWORD_LIMIT = 1000  # Discord max keywords per custom-keyword rule
 AUTOMOD_ALLOWLIST_LIMIT = 100  # Discord max allow_list entries on a KEYWORD rule
 AUTOMOD_WORD_MAX_LEN = 60     # Discord max length per keyword
+AUTOMOD_REGEX_LIMIT = 10      # Discord max regex patterns per rule
+AUTOMOD_REGEX_MAX_LEN = 260   # Discord max length per regex pattern
 
-# key -> (label, [terms]). Keys are the slash-choice values; labels are
-# what users see. Terms are the most common slurs / profanity /
-# harassment words for that language, researched from public
-# multilingual moderation lists (readme-SVG/Banned-words per-language
-# files, LDNOOBW, Spot's banned-words list, and a dialect-by-dialect
-# Arabic profanity guide) — this is a blocklist for a moderation
-# filter, nothing here is aimed at anyone. Ambiguous or ordinary words
-# were left out (e.g. Turkish "am", French "bite", Portuguese "pau").
-# One word is deliberately NOT in any list and is allowlisted by
-# default instead (see AUTOMOD_DEFAULT_ALLOWLIST below).
+# key -> rule name, in sync order. "profiles" is the member-profile rule.
+AUTOMOD_RULES = {
+    "slurs": "🪄 Slurs",
+    "profanity": "🪄 Profanity & Disgusting Slang",
+    "instant": "🪄 Instant Term",
+    "evasion": "🪄 Evasion",
+    "profiles": "🪄 Profiles",
+}
+AUTOMOD_RULE_NAMES = set(AUTOMOD_RULES.values())
+
+# key -> (label, [slurs], [profanity / disgusting slang / insults]).
+# Keys are the slash-choice values; labels are what users see.
 AUTOMOD_LANGUAGES = {
     "en": ("English", [
-        "fuck", "shit", "bitch", "bastard", "cunt", "whore", "slut",
-        "dick", "pussy", "asshole", "motherfucker", "kill yourself",
         "faggot", "fag", "nigger", "retard", "retarded", "dyke",
         "chink", "spic", "kike", "kyke", "coon", "gook", "wetback",
         "beaner", "towelhead", "raghead", "tranny", "shemale",
-        "sandnigger", "honky", "spaz", "jigaboo", "heeb",
+        "sandnigger", "honky", "jigaboo", "heeb", "abbo", "africoon",
+        "argie", "camel jockey", "chinaman", "ching chong", "cracker",
+        "darkie", "jap", "kraut", "mick", "paki", "wop", "dago",
+        "guinea", "redskin", "squaw", "gypsy", "gypo", "hymie",
+        "zipperhead", "slopehead", "moon cricket", "porch monkey",
+        "jungle bunny", "uncle tom",
+    ], [
+        "fuck", "shit", "bitch", "bastard", "cunt", "whore", "slut",
+        "dick", "pussy", "asshole", "motherfucker", "spaz",
+        "porn", "porno", "pornography", "hentai", "xxx", "onlyfans",
+        "blowjob", "blow job", "handjob", "rimjob", "deepthroat",
+        "orgasm", "masturbate", "masturbation", "ejaculate", "cum",
+        "jizz", "dildo", "vibrator", "fetish", "erotic", "hardcore",
+        "cock", "penis", "vagina", "clitoris", "boobs", "boob", "tits",
+        "breasts", "clit", "nipple", "nude", "nudes", "anal", "anus",
+        "suck my dick", "suck dick", "eat my dick", "suck my cock",
+        "creampie", "bukkake", "anal sex", "sexy",
+        "idiot", "stupid", "dumb", "moron", "imbecile", "cretin",
+        "dumbass", "asshat", "skank", "hoe", "douchebag", "jackass",
+        "prick", "twat", "wanker", "bollocks", "goddamn", "damn",
+        "arsehole", "dickhead", "son of a bitch", "bullshit",
+        "horseshit", "dipshit", "shithead", "fuck off",
     ]),
     "ar": ("Arabic", [
+        "خول", "لوطي", "شاذ", "سحاقية", "سحاق", "لواط", "مخنث",
+        "خنيث", "خنثي", "ديوث", "قواد", "عرص", "كافر", "مرتد",
+        "مجوسي", "رافضي",
+    ], [
         "شرموطة", "قحبة", "عاهرة", "كلب", "ابن الكلب", "حمار", "غبي",
         "أحمق", "خرا", "زب", "كس", "يلعن", "ابن الشرموطة", "وسخ",
         "ابن حرام", "ابن زنا", "اخرس", "انقلع", "بزاز", "طيز", "نيك",
-        "متناك", "متناكة", "عرص", "خول", "لوطي", "شاذ", "سحاقية",
-        "كس امك", "ابن اللبوة", "ابن المتناكة", "ابن القحبة",
-        "ابن العاهرة", "ايري فيك", "الله يلعنك", "يخرب بيتك",
-        "يلعن أبوك", "يلعن شكلك", "زبالة", "حقير", "قواد", "ديوث",
-        "مخنث", "خنيث", "منيك", "مص ايري", "قذر", "قرف",
+        "متناك", "متناكة", "عرص", "ابن اللبوة", "ابن المتناكة",
+        "ابن القحبة", "ابن العاهرة", "ايري فيك", "الله يلعنك",
+        "يخرب بيتك", "يلعن أبوك", "يلعن شكلك", "زبالة", "حقير",
+        "مص ايري", "قذر", "قرف", "منيك", "كس امك", "كس أمك",
+        "أمك زانية", "يا حيوان", "يا كذاب", "يا مجنون", "يا عبيط",
+        "يا بهيم", "لعنة الله عليك", "تبا لك", "إذهب إلى الجحيم",
+        "يا حمار", "يا كلب", "يا غبي", "بعبوص", "هنيكك", "يا جزمة",
+        "زبي في بقك", "يا زبالة", "هبيل", "مكوه", "جرار", "ممسوخ",
+        "زامل", "سكس", "بظر", "فرج", "قضيب", "شهوة", "جماع", "لحس",
+        "لعق", "مص", "ثدي", "حلمة", "شرج", "بيضان", "بز", "تفو",
+        "تفو عليك", "تبا", "اللعنة", "لعنة", "يا ابن الكلب",
+        "احتلام", "مفلقسة", "تمص", "مبادل",
+        # Transliterated dialect slang (how it is actually typed in chat)
+        "sharmuta", "kahba", "kuss ummak", "kus ummak",
+        "ibn el sharmuta", "khawal", "zamel", "weld lkahba",
+        "ya 7mar", "airi feek",
     ]),
     "es": ("Spanish", [
-        "puta", "puto", "mierda", "cabrón", "joder", "coño", "gilipollas",
-        "imbécil", "hijo de puta", "pendejo", "verga", "chinga", "culero",
-        "maldito", "bollera", "marica", "maricón", "mariconazo", "joto",
-        "travesti", "hija de puta", "hijoputa", "perra", "zorra",
-        "ramera", "pinche", "ojete", "idiota", "estúpido", "chingar",
-        "cojones", "culo", "concha", "concha de tu madre", "follar",
-        "chinga tu madre", "carajo", "cabrones",
+        "marica", "maricón", "mariconazo", "joto", "bollera",
+        "travesti", "sudaca", "panchito", "tortillera", "invertido",
+        "mariposón", "mariquita", "traveco", "travelo",
+    ], [
+        "puta", "puto", "mierda", "cabrón", "joder", "coño",
+        "gilipollas", "imbécil", "hijo de puta", "pendejo", "verga",
+        "chinga", "culero", "maldito", "hija de puta", "hijoputa",
+        "perra", "zorra", "ramera", "pinche", "ojete", "idiota",
+        "estúpido", "chingar", "cojones", "culo", "concha",
+        "concha de tu madre", "follar", "chinga tu madre", "carajo",
+        "cabrones", "porno", "mamada", "chupada", "correrse", "paja",
+        "tetas", "pene", "ano", "me cago en dios",
+        "hijo de la gran puta", "vete a la mierda", "cagada",
     ]),
     "pt": ("Portuguese", [
+        "bicha", "paneleiro", "veado", "viado", "sapatão", "traveco",
+        "baitola", "boiola", "viadinho", "bichinha", "sapata",
+    ], [
         "merda", "porra", "caralho", "puta", "filho da puta", "cacete",
         "bosta", "foda-se", "desgraça", "idiota", "otário", "cu",
-        "bicha", "paneleiro", "veado", "viado", "puta que pariu",
-        "puta que te pariu", "vai tomar no cu", "vai-te foder", "foder",
-        "boceta", "cona", "xana", "vadia", "sacanagem", "corno",
-        "biscate", "cabrao", "chochota", "esporra", "queca", "cagar",
+        "puta que pariu", "puta que te pariu", "vai tomar no cu",
+        "vai-te foder", "foder", "boceta", "cona", "xana", "vadia",
+        "sacanagem", "corno", "biscate", "cabrao", "chochota",
+        "esporra", "queca", "cagar", "porno", "punheta", "boquete",
+        "gozar", "peitos", "se foder", "vai se foder", "filho da mãe",
+        "bunda", "peito", "tesão", "safado", "safada", "nojento",
+        "fdp", "vsf", "tnc",
     ]),
     "fr": ("French", [
+        "gouine", "pédé", "pédale", "tapette", "nègre", "negro",
+        "bougnoule", "youpin", "raton", "bicot", "bamboula",
+        "niakoué", "chinetoque", "bridé", "tarlouze", "fiotte",
+        "travelo", "sale arabe", "sale juif",
+    ], [
         "merde", "putain", "connard", "salope", "bordel", "enculé",
         "fils de pute", "cul", "chier", "connasse",
-        "gouine", "pédé", "pédale", "tapette", "nègre", "negro",
         "nique ta mère", "nique ta race", "va te faire foutre",
         "ferme ta gueule", "ta gueule", "salaud", "pute",
         "fille de pute", "enculée", "enfoiré", "couilles", "chatte",
         "branleur", "merdeux", "pouffiasse", "conne", "bâtard",
         "emmerder", "trou du cul", "baiser", "foutre",
+        "porno", "pipe", "branlette", "jouir", "seins", "baise",
+        "aller se faire foutre", "putain de merde", "espèce de con",
+        "tête de con", "débile", "crétin", "abrutis",
     ]),
     "de": ("German", [
-        "Scheiße", "Scheisse", "Arschloch", "Wichser", "Hurensohn", "Fotze",
-        "Schlampe", "Dreck", "Idiot", "Schwanz", "Miststück", "Bastard",
-        "arsch", "fick", "ficken", "hure", "nutte", "schwuchtel",
-        "neger", "nigger", "kanake", "pimmel", "muschi", "kacke",
-        "wichsen", "arschficker", "dödel", "flittchen", "hackfresse",
-        "bratze",
+        "neger", "nigger", "kanake", "schwuchtel", "Zigeuner",
+        "Itaker", "Spaghettifresser", "Kümmeltürke", "Tunte",
+        "Polacke", "Russki", "Behinderter", "behinderte",
+    ], [
+        "Scheiße", "Scheisse", "Arschloch", "Wichser", "Hurensohn",
+        "Fotze", "Schlampe", "Dreck", "Idiot", "Schwanz",
+        "Miststück", "Bastard", "arsch", "fick", "ficken", "hure",
+        "nutte", "pimmel", "muschi", "kacke", "wichsen",
+        "arschficker", "dödel", "flittchen", "hackfresse", "bratze",
+        "Porno", "blasen", "Titten", "leck mich",
+        "leck mich am Arsch", "verpiss dich", "halt die Fresse",
+        "halt dein Maul", "dummkopf", "Dummkopf", "Vollidiot",
+        "Scheißkerl", "Mistkerl", "Sau", "Schwein", "fick dich",
+        "fick dich ins Knie",
     ]),
     "tr": ("Turkish", [
-        "amk", "siktir", "orospu", "piç", "salak", "gerizekalı", "yarrak",
-        "göt", "bok", "şerefsiz", "aptal", "kahpe", "amına koyayım",
-        "amcık", "sik", "sikmek", "taşak", "kaltak", "götveren",
-        "saksocu", "otuz birci", "çingene", "sıçmak",
+        "çingene", "ibne", "puşt", "gavat", "kavat", "dönme",
+        "lubunya", "travesti", "zibidi", "yavşak",
+    ], [
+        "amk", "siktir", "orospu", "piç", "salak", "gerizekalı",
+        "yarrak", "göt", "bok", "şerefsiz", "aptal", "kahpe",
+        "amına koyayım", "amcık", "sik", "sikmek", "taşak", "kaltak",
+        "götveren", "saksocu", "otuz birci", "çingene", "sıçmak",
+        "porno", "sikişmek", "boşalmak", "meme", "vajina", "penis",
+        "31", "siktir git", "ananı sikeyim", "anneni sikeyim",
+        "siktir lan", "mal", "gerzek", "dangalak",
     ]),
     "ru": ("Russian", [
+        "пидор", "пидорас", "педик", "хохол", "чурка", "жид",
+        "хач", "негр", "даун", "ниггер", "хачик", "азер",
+        "черножопый", "москаль", "кацап", "гомик", "чурбан",
+    ], [
         "блядь", "сука", "хуй", "пизда", "ебать", "мудак",
-        "говно", "ублюдок", "нахуй", "чёрт",
-        "пидор", "дебил", "пидорас", "чмо", "хохол", "чурка", "жид",
-        "хач", "негр", "педик", "даун", "гандон",
+        "говно", "ублюдок", "нахуй", "чёрт", "дебил", "чмо",
+        "гандон", "порно", "минет", "кончить", "сиськи", "жопа",
+        "член", "пошёл на хуй", "иди на хуй", "долбоёб", "тупица",
+        "придурок", "урод", "сволочь", "мразь", "пиздец", "хуета",
+        "блять", "заебал", "отъебись",
     ]),
     "hi": ("Hindi", [
-        "madarchod", "behenchod", "chutiya", "saala", "harami", "kutta",
-        "gandu", "randi", "bakchod", "chut", "lund", "bhenchod",
-        "bhosad", "bhosadi ke", "chinki", "paki", "hijra", "hijda",
-        "kanjar", "bhangi", "kamine", "kaminey", "lodu", "loda",
-        "jhant", "tatti", "suar", "teri maa ki chut", "maa ki chut",
-        "madar chod", "bhadva", "gaand", "chodu", "saali randi",
-        "kutte ki aulad", "najayaz", "tharki", "choot",
+        "chinki", "paki", "hijra", "hijda", "kanjar", "bhangi",
+        "chamar", "katua", "katuwa", "madrasi",
+    ], [
+        "madarchod", "behenchod", "chutiya", "saala", "harami",
+        "kutta", "gandu", "randi", "bakchod", "chut", "lund",
+        "bhenchod", "bhosad", "bhosadi ke", "kamine", "kaminey",
+        "lodu", "loda", "jhant", "tatti", "suar", "teri maa ki chut",
+        "maa ki chut", "madar chod", "bhadva", "gaand", "chodu",
+        "saali randi", "kutte ki aulad", "najayaz", "tharki", "choot",
+        "bhosdike", "laude", "lauda", "chutiye", "bhen ke lode",
+        "maa ke lode", "tere maa ki", "chut mar", "gaand mar",
+        "porn", "sexy", "boobs", "tits", "dick", "cock", "fuck",
+        "shit", "bitch",
     ]),
     "id": ("Indonesian", [
+        "banci", "bencong", "homo", "kafir", "murtad",
+    ], [
         "anjing", "bangsat", "kontol", "memek", "tolol", "goblok",
         "bajingan", "brengsek", "kampret", "sialan", "bodoh", "jancok",
-        "anjay", "anjim", "anjir", "asu", "banci", "bencong", "bego",
-        "jancuk", "jalang", "lonte", "sundal", "perek", "monyet",
-        "kunyuk", "tai", "taik", "sampah", "dungu", "haram jadah",
-        "jembut", "peju", "ngentot", "ngocok", "pantat", "babi",
-        "bejad", "kampungan", "burit", "cemen",
+        "anjay", "anjim", "anjir", "asu", "bego", "jancuk", "jalang",
+        "lonte", "sundal", "perek", "monyet", "kunyuk", "tai", "taik",
+        "sampah", "dungu", "haram jadah", "jembut", "peju", "ngentot",
+        "ngocok", "pantat", "babi", "bejad", "kampungan", "burit",
+        "cemen", "porno", "bokep", "coli", "sange", "tetek", "toket",
+        "pepek", "vagina", "penis", "ewe", "ngewe", "dasar anjing",
+        "otak udang", "idiot", "tai kucing", "mampus", "mati aja",
     ]),
     "ja": ("Japanese", [
-        "くそ", "バカ", "死ね", "クソ", "ちくしょう", "アホ", "糞", "馬鹿",
-        "てめえ", "ふざけるな", "くたばれ", "しね",
-        "ニガー", "ホモ", "オカマ", "ちんこ", "まんこ", "ビッチ",
-        "ファック", "変態", "デブ", "やりまん",
+        "ニガー", "ホモ", "オカマ", "チョン", "支那", "支那人",
+        "土人", "エタ", "穢多", "非人",
+    ], [
+        "くそ", "バカ", "死ね", "クソ", "ちくしょう", "アホ", "糞",
+        "馬鹿", "てめえ", "ふざけるな", "くたばれ", "しね",
+        "ちんこ", "まんこ", "ビッチ", "ファック", "変態", "デブ",
+        "やりまん", "ポルノ", "エロ", "おっぱい", "セックス",
+        "フェラ", "オナニー", "射精", "アナル", "バイブ",
+        "うるさい", "黙れ", "消えろ", "クズ", "ゴミ", "クソ野郎",
+        "バカ野郎", "アホ野郎", "クソガキ",
     ]),
     "ko": ("Korean", [
+        "짱깨", "쪽바리", "김치녀", "된장녀", "한남",
+    ], [
         "씨발", "개새끼", "병신", "좆", "미친", "바보", "죽어", "닥쳐",
-        "염병", "시발", "개년", "멍청이",
-        "개자식", "개좆", "계집년", "고자", "니기미", "또라이",
-        "미친새끼", "씨발놈", "씹새끼", "창녀", "짱깨", "쪽바리",
-        "후레아들", "좆만", "죽일년", "종간나", "잡년", "애자",
-        "쌍놈", "개차반",
+        "염병", "시발", "개년", "멍청이", "개자식", "개좆", "계집년",
+        "고자", "니기미", "또라이", "미친새끼", "씨발놈", "씹새끼",
+        "창녀", "후레아들", "좆만", "죽일년", "종간나", "잡년",
+        "애자", "쌍놈", "개차반", "포르노", "야동", "자위", "사정",
+        "가슴", "보지", "자지", "섹스", "오럴", "꺼져", "좆같다",
+        "좆까", "엿먹어",
     ]),
 }
 
 # Instant-termination coverage — always on, regardless of which
 # languages are enabled. These are the categories that get a Discord
 # server terminated outright, taken from the Dec 8 termination-words
-# list and Spot's banned-words list (same source, same terms):
-# child safety, violent threats / terror / extremism, doxxing and
-# private-info sharing, and scam / phishing. No slurs in here.
+# list and Spot's banned-words list (same source, same terms), plus
+# cross-language equivalents: child safety, violent threats / terror
+# / extremism, doxxing and private-info sharing, and scam / phishing.
+# No slurs in here. "kill yourself" lives here (self-harm), not in
+# the per-language profanity lists.
 AUTOMOD_INSTANT_TERMS = [
     # Child safety
-    "cp", "child porn", "lolicon", "shota", "loli", "jailbait",
-    "minor sex", "underage sex", "groom a minor", "grooming a minor",
-    "groom minor", "send pics dont tell",
-    "13 sex", "14 sex", "15 sex", "16 sex",
+    "cp", "child porn", "child pornography", "child sex", "kid sex",
+    "teen sex", "minor porn", "child abuse", "pedophile", "pedo",
+    "groomer", "grooming", "send nudes", "nudes minor", "cp trade",
+    "cp link", "underage", "under age", "jail bait", "jailbait",
+    "lolicon", "shota", "loli", "minor sex", "underage sex",
+    "groom a minor", "grooming a minor", "groom minor",
+    "send pics dont tell", "rape minor", "molest", "molester",
+    "child molester", "sex with minor", "sex with a minor",
+    "fuck a minor", "fuck minor",
+    "13 sex", "14 sex", "15 sex", "16 sex", "12 sex", "17 sex",
+    "lolita", "児童性虐待", "幼児性愛者", "ロリータ", "児童ポルノ",
+    "ロリコン", "ペドフィリア", "아동 성폭행", "미성년자", "로리",
+    "детское порно", "педофил", "pornografía infantil",
+    "pornographie infantile", "kinderporno", "çocuk pornosu",
+    "बाल पोर्न", "porno anak", "اغتصاب", "اغتصاب طفل",
+    "ネオ・ナチ",
     # Violent threats / terror / extremism
     "shoot up school", "bomb threat", "kill all", "isis", "al qaeda",
-    "heil hitler", "nazi", "white power", "swat",
-    "kys", "go kill yourself",
+    "al-shabaab", "boko haram", "taliban", "heil hitler", "hitler",
+    "nazi", "neo nazi", "neo-nazi", "white power",
+    "white supremacist", "kkk", "gas the jews", "kill jews",
+    "kill muslims", "kill blacks", "kill gays", "swat",
+    "kys", "go kill yourself", "kill yourself", "kill urself",
+    "k yourself", "unalive yourself", "shoot up", "school shooting",
+    "mass shooting", "bomb the", "blow up school", "i will kill you",
+    "i'll kill you", "i will murder", "i will shoot", "i will stab",
+    "i will bomb", "i will rape", "i will kill", "beheading",
+    "snuff film",
     # Doxxing / private personal information
     "dox", "doxx", "ip logger", "grabify", "address leak",
-    "ip grabber", "your ip is",
+    "ip grabber", "your ip is", "home address", "phone number",
+    "ssn", "social security", "social security number",
+    "credit card number", "credit card", "password leak",
+    "leaked address", "leak address", "leak ip", "ip address",
+    "your address is",
     # Scam / phishing — fake freebies, fake verify/login, fake domains
     "free nitro", "nitro gift", "nitro giveaway", "free steam",
     "crypto giveaway", "double your money", "dm me for free",
     "claim your prize", "you won", "free robux", "free vbucks",
     "steam gift card", "accidentally reported", "verify your account",
-    "click the link to claim",
-    "児童性虐待", "幼児性愛者", "ロリ", "ロリータ", "lolita", "ネオ・ナチ",
+    "click the link to claim", "claim nitro", "nitro code",
+    "gift nitro", "free gift card", "send btc", "double crypto",
+    "crypto doubling",
     "discorcl", "disord", "discord-gift", "discord-nitro",
     "discord-nitro-free", "get-nitro", "steamcommunlty",
     "stemcommunity", "steamgift", "steam-nitro", "discord-verify",
     "discord-login", "discord-support", "iplogger", "iplogger.org",
-    "grabify.link",
+    "grabify.link", "discord-app", "discordapp-gift",
+    "free-discord-nitro", "nitro-free", "steam-free", "robux-free",
+    "vbucks-free",
 ]
+
+# Words that are allowed by default in every guild — seeded into a
+# fresh allowlist once (see automod_state). Removing one with
+# /filter allow remove is respected and never re-seeded.
+AUTOMOD_DEFAULT_ALLOWLIST = ["nigga"]
+
+# ---------------------------------------------------------------- evasion --
+# Rule 4 ("🪄 Evasion") catches advanced use of the highest-risk
+# terms: leetspeak, spaced-out letters, repeated characters, common
+# misspellings, wildcard forms and unicode homoglyphs. All variants
+# are GENERATED from the base terms below (deterministic, so the
+# tests can check them) — never hand-typed one by one.
+#
+# Deliberate exclusions, checked by tests:
+# - No variant of the allowlisted word is ever generated (no base
+#   term contains it, and the generator skips anything containing it).
+# - No `*term*` anywhere-wildcard for short/generic roots that also
+#   match normal words (e.g. no `*hoe*` — it would match "shoe";
+#   no `*cum*` — "document"; no `*anal*` — "analysis").
+# - No `?` wildcard: Discord AutoMod does not support it, only `*`.
+
+# Highest-risk single-word bases for evasion variants (English +
+# the most-typed cross-language terms). Multi-word phrases are
+# excluded — spacing/leetspeak variants of phrases are covered by
+# the regex patterns below instead.
+EVASION_BASE_TERMS = [
+    "fuck", "shit", "bitch", "cunt", "whore", "slut", "dick",
+    "cock", "pussy", "asshole", "motherfucker", "faggot", "nigger",
+    "retard", "chink", "spic", "kike", "coon", "gook", "tranny",
+    "dyke", "bastard", "wanker", "bollocks", "twat", "prick",
+    "douchebag", "jackass", "skank", "cum", "blowjob", "porn",
+    "hentai", "anal", "dildo", "kys", "isis", "nazi", "loli",
+    "dox", "puta", "puto", "mierda", "verga", "merda", "porra",
+    "caralho", "putain", "merde", "salope", "Scheiße", "Arschloch",
+    "Wichser", "Hurensohn", "orospu", "yarrak", "блядь", "сука",
+    "хуй", "madarchod", "chutiya", "kontol", "memek", "씨발",
+    "개새끼", "병신",
+]
+
+# Common misspellings of the highest-risk English terms (hand list).
+EVASION_MISSPELLINGS = {
+    "fuck": ["fuk", "fck", "fukk", "fucc"],
+    "shit": ["shyt", "sht", "shite"],
+    "bitch": ["bich", "biatch", "beotch", "btch"],
+    "cunt": ["cnt", "kunt"],
+    "whore": ["hoar", "hor"],
+    "slut": ["slutt"],
+    "dick": ["dicc", "dik"],
+    "cock": ["cok", "cawk"],
+    "asshole": ["ashole"],
+    "motherfucker": ["motherfuker", "muthafucka"],
+    "faggot": ["fagot", "faget", "phaggot"],
+    "nigger": ["niger", "niggar", "nigur"],
+    "retard": ["retart", "ritard"],
+    "chink": ["chinc"],
+    "spic": ["spik"],
+    "gook": ["guk"],
+    "tranny": ["trannie"],
+    "dyke": ["dike"],
+    "bastard": ["bassterd", "basterd"],
+    "wanker": ["wankr"],
+    "bollocks": ["bollox"],
+    "twat": ["twot"],
+    "prick": ["prik"],
+    "jackass": ["jackarse"],
+    "cum": ["cumm"],
+    "porn": ["prn"],
+    "anal": ["anl"],
+    "dildo": ["dildoe"],
+}
+
+# Prefix wildcards (`term*` — catches suffixed forms like
+# "fucking", "faggots"). Roots that also start normal words are
+# excluded (e.g. no `anal*` — "analysis").
+EVASION_PREFIX_TERMS = [
+    "fuck", "shit", "bitch", "cunt", "whore", "slut", "dick",
+    "cock", "pussy", "asshole", "motherfucker", "faggot", "nigger",
+    "retard", "chink", "spic", "kike", "coon", "gook", "tranny",
+    "dyke", "bastard", "wanker", "bollocks", "twat", "prick",
+    "douchebag", "jackass", "skank", "porn", "blowjob", "hentai",
+    "dildo", "puta", "merda", "porra", "caralho", "putain",
+    "merde", "salope", "Arschloch", "Wichser", "Hurensohn",
+    "orospu", "yarrak", "madarchod", "chutiya", "kontol", "memek",
+    "씨발", "개새끼", "병신", "isis", "nazi", "loli", "dox",
+]
+
+# Anywhere wildcards (`*term*` — catches compounds like
+# "motherfucker", "bullshit"). Only distinctive roots, never short
+# or generic ones (see the exclusions note above).
+EVASION_ANYWHERE_TERMS = [
+    "nigger", "faggot", "motherfucker", "cunt", "fuck", "shit",
+    "bitch", "slut", "whore", "dick", "cock", "retard", "chink",
+    "spic", "kike", "porn",
+]
+
+_LEET_MAP = {"a": "4", "b": "8", "e": "3", "g": "9", "i": "1",
+             "l": "1", "o": "0", "s": "5", "t": "7", "z": "2"}
+# Latin -> Cyrillic lookalikes (homoglyphs).
+_HOMOGLYPH_MAP = {"a": "а", "e": "е", "o": "о", "p": "р", "c": "с",
+                  "x": "х", "y": "у", "s": "ѕ", "h": "һ", "t": "т",
+                  "m": "м", "k": "к", "i": "і", "j": "ј",
+                  "A": "А", "E": "Е", "O": "О", "P": "Р", "C": "С",
+                  "X": "Х", "Y": "У", "H": "Н", "K": "К", "M": "М",
+                  "T": "Т"}
+_VOWELS = "aeiouAEIOU"
+
+
+# The one exception: this word and its variants are never filtered.
+# The guard is precise on purpose — a plain keyword only matches
+# its exact whole word, so a variant that merely *contains* the
+# exception as a substring (e.g. a misspelling of a different word)
+# does not catch it. Only exact exception words, and wildcard
+# patterns whose core would match an exception word, are rejected.
+_EVASION_EXCEPTION = ("nigga", "niggas", "niggaz", "niggah")
+
+
+def _evasion_safe(term: str) -> bool:
+    """True if this evasion keyword may be used. Rejects the
+    exception word, its variants, and any wildcard pattern that
+    would match one of them."""
+    core = term.lower().replace("*", "")
+    if core in _EVASION_EXCEPTION:
+        return False
+    if "*" in term:
+        # A wildcard core that is a prefix of an exception word (or
+        # vice versa) would match the exception word.
+        for exc in _EVASION_EXCEPTION:
+            if exc.startswith(core) or core.startswith(exc):
+                return False
+    return True
+
+
+def _leet_variant(term: str) -> str | None:
+    """Full leetspeak: every mappable letter replaced (fuck -> f*ck
+    with 0/3 style digits). Returns None if nothing maps."""
+    out = "".join(_LEET_MAP.get(ch, ch) for ch in term.lower())
+    return out if out != term.lower() else None
+
+
+def _symbol_variant(term: str) -> str | None:
+    """@/$ leetspeak for terms with an a or s: a -> @, s -> $,
+    other mappable letters -> digits (asshole -> @55h0l3)."""
+    low = term.lower()
+    if "a" not in low and "s" not in low:
+        return None
+    out = "".join({"a": "@", "s": "$"}.get(ch, _LEET_MAP.get(ch, ch))
+                  for ch in low)
+    return out if out != low else None
+
+
+def _spaced_variant(term: str) -> str | None:
+    """Spaced-out letters: f u c k. Single words, 3+ letters only."""
+    low = term.lower()
+    if len(low) < 3 or " " in low:
+        return None
+    return " ".join(low)
+
+
+def _doubled_vowel_variant(term: str) -> str | None:
+    """Repeated character: double the first vowel (fuck -> fuuck)."""
+    low = term.lower()
+    for i, ch in enumerate(low):
+        if ch in _VOWELS:
+            return low[:i] + ch + low[i:]
+    return None
+
+
+def _homoglyph_variant(term: str) -> str | None:
+    """Cyrillic lookalikes: fuсk, niggеr. Only Latin-script terms
+    with at least one mappable letter."""
+    if not term.isascii():
+        return None
+    out = "".join(_HOMOGLYPH_MAP.get(ch, ch) for ch in term)
+    return out if out != term else None
+
+
+def automod_evasion_keywords(cfg: dict) -> list:
+    """Generated evasion variants for the highest-risk terms of the
+    enabled languages (English bases always apply; cross-language
+    bases apply when their language is on) + misspellings +
+    wildcards. De-duplicated, capped at Discord's per-rule limit."""
+    langs = automod_state({"automod": cfg})["languages"]
+    seen = []
+    for term in EVASION_BASE_TERMS:
+        if not _evasion_safe(term):
+            continue
+        lang = _evasion_base_language(term)
+        if lang is not None and lang not in langs:
+            continue
+        for variant in (_leet_variant(term), _symbol_variant(term),
+                        _spaced_variant(term),
+                        _doubled_vowel_variant(term),
+                        _homoglyph_variant(term)):
+            if variant and _evasion_safe(variant) and variant not in seen:
+                seen.append(variant)
+    for term, variants in EVASION_MISSPELLINGS.items():
+        for variant in variants:
+            if _evasion_safe(variant) and variant not in seen:
+                seen.append(variant)
+    for term in EVASION_PREFIX_TERMS:
+        variant = term.lower() + "*"
+        if _evasion_safe(term) and variant not in seen:
+            seen.append(variant)
+    for term in EVASION_ANYWHERE_TERMS:
+        variant = "*" + term.lower() + "*"
+        if _evasion_safe(term) and variant not in seen:
+            seen.append(variant)
+    return seen[:AUTOMOD_KEYWORD_LIMIT]
+
+
+def _evasion_base_language(term: str) -> str | None:
+    """The language a non-English evasion base belongs to, or None
+    for English / language-independent terms. English terms are
+    checked first — a term that is also in the English lists (e.g.
+    "fuck" also appears in Hinglish) is language-independent."""
+    _label, en_slurs, en_prof = AUTOMOD_LANGUAGES["en"]
+    if term in en_slurs or term in en_prof:
+        return None
+    for lang, (_label, slurs, profanity) in AUTOMOD_LANGUAGES.items():
+        if lang == "en":
+            continue
+        if term in slurs or term in profanity:
+            return lang
+    return None
+
+
+# Regex patterns for the Evasion rule (Discord allows 10 per rule,
+# Rust flavor, max 260 chars each): spaced / punctuated forms of
+# the 10 highest-risk terms — f u c k, f.u.c.k, f_u_c_k, f-u-c-k.
+# (?i) makes them case-insensitive.
+EVASION_REGEX_PATTERNS = [
+    r"(?i)f[\s._-]*u[\s._-]*c[\s._-]*k",
+    r"(?i)s[\s._-]*h[\s._-]*i[\s._-]*t",
+    r"(?i)b[\s._-]*i[\s._-]*t[\s._-]*c[\s._-]*h",
+    r"(?i)c[\s._-]*u[\s._-]*n[\s._-]*t",
+    r"(?i)n[\s._-]*i[\s._-]*g[\s._-]*g[\s._-]*e[\s._-]*r",
+    r"(?i)f[\s._-]*a[\s._-]*g[\s._-]*g[\s._-]*o[\s._-]*t",
+    r"(?i)d[\s._-]*i[\s._-]*c[\s._-]*k",
+    r"(?i)c[\s._-]*o[\s._-]*c[\s._-]*k",
+    r"(?i)w[\s._-]*h[\s._-]*o[\s._-]*r[\s._-]*e",
+    r"(?i)s[\s._-]*l[\s._-]*u[\s._-]*t",
+]
+
 
 # Words that are allowed by default in every guild — seeded into a
 # fresh allowlist once (see automod_state). Removing one with
@@ -1510,7 +1916,9 @@ AUTOMOD_DEFAULT_ALLOWLIST = ["nigga"]
 
 def automod_state(state: dict) -> dict:
     """Return state['automod'], migrating/merging defaults in place.
-    All 12 languages on by default; old/corrupt saves fall back to all."""
+    All 12 languages on by default; old/corrupt saves fall back to all.
+    Old single-rule saves (cfg["rule_id"]) migrate to rule_ids and
+    the legacy rule is deleted on the next setup."""
     cfg = state.get("automod")
     if not isinstance(cfg, dict):
         cfg = {}
@@ -1539,24 +1947,85 @@ def automod_state(state: dict) -> dict:
             if word not in cfg["allowlist"]:
                 cfg["allowlist"].append(word)
         cfg["allow_seeded"] = True
-    if "rule_id" not in cfg:
-        cfg["rule_id"] = None
+    rule_ids = cfg.get("rule_ids")
+    if not isinstance(rule_ids, dict):
+        rule_ids = {}
+    cfg["rule_ids"] = {key: (rule_ids.get(key) if isinstance(
+        rule_ids.get(key), int) else None) for key in AUTOMOD_RULES}
+    if isinstance(cfg.get("rule_id"), int):
+        # Old single-rule save: remember it so setup can delete the
+        # legacy "🪄 Filter" rule, then drop the old key.
+        cfg["legacy_rule_id"] = cfg.pop("rule_id")
     return cfg
 
 
-def automod_keywords(cfg: dict) -> list:
-    """Combined keyword list: instant-termination terms (always on)
-    plus the enabled languages, de-duplicated, capped at Discord's
-    per-rule limit."""
+def automod_slur_keywords(cfg: dict) -> list:
+    """Rule 1: slurs of the enabled languages, de-duplicated."""
     seen = []
-    for word in AUTOMOD_INSTANT_TERMS:
-        if word not in seen:
-            seen.append(word)
     for lang in automod_state({"automod": cfg})["languages"]:
         for word in AUTOMOD_LANGUAGES[lang][1]:
             if word not in seen:
                 seen.append(word)
     return seen[:AUTOMOD_KEYWORD_LIMIT]
+
+
+def automod_profanity_keywords(cfg: dict) -> list:
+    """Rule 2: profanity / disgusting slang of the enabled languages."""
+    seen = []
+    for lang in automod_state({"automod": cfg})["languages"]:
+        for word in AUTOMOD_LANGUAGES[lang][2]:
+            if word not in seen:
+                seen.append(word)
+    return seen[:AUTOMOD_KEYWORD_LIMIT]
+
+
+def automod_instant_keywords() -> list:
+    """Rule 3: instant-termination terms. Always on, no language."""
+    return list(AUTOMOD_INSTANT_TERMS)
+
+
+def automod_profile_keywords(cfg: dict) -> list:
+    """Rule 5 (profiles): instant terms first, then slurs, then
+    profanity — so if the list ever hits Discord's 1000-keyword cap,
+    the highest-risk terms survive the cut."""
+    seen = []
+    for word in AUTOMOD_INSTANT_TERMS:
+        if word not in seen:
+            seen.append(word)
+    for word in automod_slur_keywords(cfg):
+        if word not in seen:
+            seen.append(word)
+    for word in automod_profanity_keywords(cfg):
+        if word not in seen:
+            seen.append(word)
+    return seen[:AUTOMOD_KEYWORD_LIMIT]
+
+
+def automod_rule_keywords(rule_key: str, cfg: dict) -> list:
+    """The keyword list for one rule key."""
+    if rule_key == "slurs":
+        return automod_slur_keywords(cfg)
+    if rule_key == "profanity":
+        return automod_profanity_keywords(cfg)
+    if rule_key == "instant":
+        return automod_instant_keywords()
+    if rule_key == "evasion":
+        return automod_evasion_keywords(cfg)
+    if rule_key == "profiles":
+        return automod_profile_keywords(cfg)
+    return []
+
+
+def automod_keywords(cfg: dict) -> list:
+    """Combined keyword list across all rules (union, de-duplicated).
+    Kept for status / tests — the rules themselves each get their
+    own list from automod_rule_keywords."""
+    seen = []
+    for key in AUTOMOD_RULES:
+        for word in automod_rule_keywords(key, cfg):
+            if word not in seen:
+                seen.append(word)
+    return seen
 
 
 def automod_language_key(name) -> str | None:
@@ -1566,7 +2035,7 @@ def automod_language_key(name) -> str | None:
     key = str(name).strip().lower()
     if key in AUTOMOD_LANGUAGES:
         return key
-    for lang, (label, _words) in AUTOMOD_LANGUAGES.items():
+    for lang, (label, _slurs, _prof) in AUTOMOD_LANGUAGES.items():
         if key == label.lower():
             return lang
     return None
@@ -1577,7 +2046,7 @@ def automod_add_language(cfg: dict, name) -> tuple:
     key = automod_language_key(name)
     if key is None:
         return False, (f"Unknown language — pick one of: "
-                       + ", ".join(label for label, _w in AUTOMOD_LANGUAGES.values()) + ".")
+                       + ", ".join(label for label, _s, _p in AUTOMOD_LANGUAGES.values()) + ".")
     langs = automod_state({"automod": cfg})["languages"]
     if key in langs:
         return False, f"{AUTOMOD_LANGUAGES[key][0]} is already on."
@@ -1588,16 +2057,16 @@ def automod_add_language(cfg: dict, name) -> tuple:
 
 def automod_remove_language(cfg: dict, name) -> tuple:
     """Disable one language. The last one can't go — Discord needs at
-    least one keyword in the rule. Returns (ok, message)."""
+    least one keyword in the content rules. Returns (ok, message)."""
     key = automod_language_key(name)
     if key is None:
         return False, (f"Unknown language — pick one of: "
-                       + ", ".join(label for label, _w in AUTOMOD_LANGUAGES.values()) + ".")
+                       + ", ".join(label for label, _s, _p in AUTOMOD_LANGUAGES.values()) + ".")
     langs = automod_state({"automod": cfg})["languages"]
     if key not in langs:
         return False, f"{AUTOMOD_LANGUAGES[key][0]} is already off."
     if len(langs) == 1:
-        return False, "Can't turn off the last language — the rule needs at least one."
+        return False, "Can't turn off the last language — the rules need at least one."
     langs.remove(key)
     cfg["languages"] = langs
     return True, f"{AUTOMOD_LANGUAGES[key][0]} is off now."
@@ -1624,8 +2093,6 @@ def automod_allow_add(cfg: dict, word) -> tuple:
 def automod_allow_remove(cfg: dict, word) -> tuple:
     """Stop allowing one word. Returns (ok, message)."""
     word = (word or "").strip().lower()
-    if not word:
-        return False, "Give me a word to remove — `/filter allow remove <word>`."
     allow = automod_state({"automod": cfg})["allowlist"]
     if word not in allow:
         return False, f"`{word}` isn't on the allowlist."
@@ -1634,12 +2101,26 @@ def automod_allow_remove(cfg: dict, word) -> tuple:
     return True, f"`{word}` is no longer allowed."
 
 
+def automod_trigger_for(rule_key: str, cfg: dict) -> discord.AutoModTrigger:
+    """The AutoMod trigger for one rule. The profiles rule uses the
+    MEMBER_PROFILE trigger type; the Evasion rule also carries the
+    regex patterns; every rule carries the shared allowlist."""
+    kwargs = {
+        "keyword_filter": automod_rule_keywords(rule_key, cfg),
+        "allow_list": list(automod_state({"automod": cfg})["allowlist"]),
+    }
+    if rule_key == "profiles":
+        kwargs["type"] = discord.AutoModRuleTriggerType.member_profile
+    else:
+        kwargs["type"] = discord.AutoModRuleTriggerType.keyword
+    if rule_key == "evasion":
+        kwargs["regex_patterns"] = list(EVASION_REGEX_PATTERNS)
+    return discord.AutoModTrigger(**kwargs)
+
+
 def automod_trigger(cfg: dict) -> discord.AutoModTrigger:
-    """The AutoMod trigger for the current languages + allowlist."""
-    return discord.AutoModTrigger(
-        type=discord.AutoModRuleTriggerType.keyword,
-        keyword_filter=automod_keywords(cfg),
-        allow_list=list(automod_state({"automod": cfg})["allowlist"]))
+    """Back-compat: the Slurs rule's trigger."""
+    return automod_trigger_for("slurs", cfg)
 
 
 def automod_actions() -> list:
@@ -1648,32 +2129,64 @@ def automod_actions() -> list:
         type=discord.AutoModRuleActionType.block_message)]
 
 
-def find_automod_rule(rules) -> object | None:
-    """The 🪄 Filter rule in a fetched rule list, or None."""
+def automod_profile_actions() -> list:
+    """The profiles rule's action: block the member's interactions.
+    A profile rule has no message to block, so Block Message does
+    not apply — Discord uses Block Member Interactions here."""
+    return [discord.AutoModRuleAction(
+        type=discord.AutoModRuleActionType.block_member_interactions)]
+
+
+def automod_rule_event_type(rule_key: str) -> discord.AutoModRuleEventType:
+    """MESSAGE_SEND for the content rules, MEMBER_UPDATE for profiles."""
+    if rule_key == "profiles":
+        return discord.AutoModRuleEventType.member_update
+    return discord.AutoModRuleEventType.message_send
+
+
+def find_automod_rule(rules, name) -> object | None:
+    """The 🪄 rule with this exact name in a fetched rule list, or None."""
     for rule in rules or []:
-        if getattr(rule, "name", None) == AUTOMOD_RULE_NAME:
+        if getattr(rule, "name", None) == name:
             return rule
     return None
+
+
+def find_automod_rules(rules) -> dict:
+    """{rule_key: rule} for every 🪄 rule found in a fetched list."""
+    found = {}
+    for rule in rules or []:
+        for key, rule_name in AUTOMOD_RULES.items():
+            if getattr(rule, "name", None) == rule_name:
+                found[key] = rule
+    return found
 
 
 def automod_status_lines(guild, state) -> list:
     """Short status lines for /automod status (slash + prefix)."""
     cfg = automod_state(state)
     lines = []
-    if cfg.get("rule_id"):
-        lines.append(f"Rule: {AUTOMOD_RULE_NAME} — on, action: block message")
-    else:
-        lines.append(f"Rule: not set up — run `/automod setup`")
+    any_set_up = False
+    for key, rule_name in AUTOMOD_RULES.items():
+        rid = cfg["rule_ids"].get(key)
+        if rid:
+            any_set_up = True
+            action = ("block interactions" if key == "profiles"
+                      else "block message")
+            lines.append(f"{rule_name}: on — "
+                         f"{len(automod_rule_keywords(key, cfg))} keywords, "
+                         f"action: {action}")
+        else:
+            lines.append(f"{rule_name}: not set up")
+    if not any_set_up:
+        lines.append("Run `/automod setup` to create the rules.")
     labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
     lines.append(f"Languages on ({len(labels)}/12): " + ", ".join(labels))
-    lines.append(f"Keywords: {len(automod_keywords(cfg))} "
-                 f"({len(AUTOMOD_INSTANT_TERMS)} instant-term + languages)")
+    lines.append(f"Instant-term keywords: {len(AUTOMOD_INSTANT_TERMS)} (always on)")
     allow = cfg["allowlist"]
     lines.append("Allowed words: " + (", ".join(f"`{w}`" for w in allow)
                                       if allow else "none"))
     return lines
-
-
 def default_state() -> dict:
     return {
         "icons": [],            # [{"name": str, "file": str}]
@@ -1700,10 +2213,11 @@ def default_state() -> dict:
         "network_name": None,        # custom name, or None = auto ("A × B")
         "network_invite_on": True,   # /network invite on/off (default on) — welcome DMs include the partner invite line
         "network_message": None,     # custom network message, or None = default ("Join our partner server {partner} here: {invite}")
-        # AutoMod ("🪄 Filter" rule, Block Message): all 12 languages on
-        # by default, default allowlist seeded, no rule created yet.
+        # AutoMod (4 content rules + 1 member-profile rule, Block
+        # Message / Block Interactions): all 12 languages on by
+        # default, default allowlist seeded, no rules created yet.
         "automod": {
-            "rule_id": None,                      # Discord rule ID, or None = not set up
+            "rule_ids": {key: None for key in AUTOMOD_RULES},
             "languages": list(AUTOMOD_LANGUAGES),  # enabled language keys
             "allowlist": list(AUTOMOD_DEFAULT_ALLOWLIST),  # words that never trigger the filter
             "allow_seeded": True,                 # default allowlist already applied
@@ -2476,7 +2990,7 @@ def build_help_embed(user):
                  "Confirm first — the other owner approves in DM (Elijah bypasses)", False),
                 ("Logs", "`/logwebhook status` — logs go through 🪄's own webhook\n"
                  "Set a log channel with `/icon logchannel #channel`", False),
-                ("AutoMod", "`/automod setup` — one 🪄 Filter rule, 12 languages\n"
+                ("AutoMod", "`/automod setup` — 4 🪄 filter rules + a profile rule, 12 languages\n"
                  "`/filter allow <word>` — let a word past the filter", False)])
 
 
@@ -6298,108 +6812,152 @@ async def logwebhook_refresh_prefix(ctx: commands.Context):
         await _prefix_reply(ctx, embed=rnk_error("Refresh failed", "I couldn't post in the log channel.", user=ctx.author))
 
 
-async def sync_automod_rule(guild, state) -> tuple:
-    """Create the 🪄 Filter rule, or update it in place if it already
-    exists (never a duplicate). Returns (ok, message). Needs Manage
-    Server on the bot — checked first, plain error if it's missing."""
+async def sync_automod_rules(guild, state, *, include_instant=True) -> tuple:
+    """Create the 4 content rules + the member-profile rule, or
+    update them in place if they already exist (never duplicates).
+    Returns (ok, message). Needs Manage Server on the bot — checked
+    first, plain error if it's missing. A legacy single "🪄 Filter"
+    rule from the old one-rule setup is deleted on the way, since
+    the 4+1 rules supersede it. With include_instant=False (used
+    after a language change) the Instant Term rule is left alone —
+    its list does not depend on languages."""
     cfg = automod_state(state)
-    keywords = automod_keywords(cfg)
-    if not keywords:
+    if not cfg["languages"]:
         return False, "Turn on at least one language first — `/automod language add <language>`."
     me = getattr(guild, "me", None)
     perms = getattr(me, "guild_permissions", None)
     if perms is not None and not getattr(perms, "manage_guild", False):
         return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
-    trigger = automod_trigger(cfg)
-    actions = automod_actions()
     try:
         rules = await guild.fetch_automod_rules()
     except discord.Forbidden:
         return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
     except discord.DiscordException as e:
         return False, f"Couldn't read the server's AutoMod rules ({e}). Try again."
-    rule = find_automod_rule(rules)
-    try:
-        if rule is not None:
-            await rule.edit(name=AUTOMOD_RULE_NAME, trigger=trigger,
-                            actions=actions, enabled=True, reason="🪄 Filter sync")
-            cfg["rule_id"] = int(rule.id)
-            verb = "updated"
-        else:
-            new_rule = await guild.create_automod_rule(
-                name=AUTOMOD_RULE_NAME,
-                event_type=discord.AutoModRuleEventType.message_send,
-                trigger=trigger, actions=actions, enabled=True,
-                reason="🪄 Filter setup")
-            cfg["rule_id"] = int(new_rule.id)
-            verb = "created"
-    except discord.Forbidden:
-        return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
-    except discord.HTTPException as e:
-        return False, (f"Discord refused the AutoMod rule ({e}). The server may already "
-                       "have the max number of AutoMod rules — delete an unused one in "
-                       "Server Settings > Safety > AutoMod and try again.")
+    found = find_automod_rules(rules)
+    legacy = find_automod_rule(rules, AUTOMOD_RULE_NAME)
+    if legacy is not None:
+        try:
+            await legacy.delete(reason="🪄 Filter replaced by the 4-rule set")
+        except discord.DiscordException:
+            pass
+        cfg.pop("legacy_rule_id", None)
+    created, updated = 0, 0
+    counts = {}
+    for key, rule_name in AUTOMOD_RULES.items():
+        if key == "instant" and not include_instant and cfg["rule_ids"].get(key):
+            counts[key] = len(automod_rule_keywords(key, cfg))
+            continue
+        keywords = automod_rule_keywords(key, cfg)
+        counts[key] = len(keywords)
+        if not keywords and key != "evasion":
+            continue  # nothing to put in this rule yet
+        trigger = automod_trigger_for(key, cfg)
+        actions = (automod_profile_actions() if key == "profiles"
+                   else automod_actions())
+        event_type = automod_rule_event_type(key)
+        rule = found.get(key)
+        try:
+            if rule is not None:
+                await rule.edit(name=rule_name, event_type=event_type,
+                                trigger=trigger, actions=actions,
+                                enabled=True, reason="🪄 AutoMod sync")
+                cfg["rule_ids"][key] = int(rule.id)
+                updated += 1
+            else:
+                new_rule = await guild.create_automod_rule(
+                    name=rule_name, event_type=event_type,
+                    trigger=trigger, actions=actions, enabled=True,
+                    reason="🪄 AutoMod setup")
+                cfg["rule_ids"][key] = int(new_rule.id)
+                created += 1
+        except discord.Forbidden:
+            return False, "Give 🪄 the **Manage Server** permission first — AutoMod rules need it."
+        except discord.HTTPException as e:
+            return False, (f"Discord refused the {rule_name} rule ({e}). The server may "
+                           "already have the max number of AutoMod rules — delete an unused "
+                           "one in Server Settings > Safety > AutoMod and try again.")
     save_state(guild.id, state)
-    return True, (f"AutoMod rule {verb} — {len(keywords)} keywords across "
-                  f"{len(cfg['languages'])} languages, action: block message.")
+    parts = ", ".join(f"{AUTOMOD_RULES[k]} ({counts[k]})" for k in AUTOMOD_RULES)
+    return True, (f"AutoMod on — {created} created, {updated} updated: {parts}. "
+                  f"Content rules block messages; 🪄 Profiles blocks member "
+                  f"interactions when a profile is edited.")
 
 
-async def delete_automod_rule(guild, state) -> tuple:
-    """Delete the 🪄 Filter rule. Languages + allowlist are kept, so
-    /automod setup brings it straight back. Returns (ok, message)."""
+async def sync_automod_rule(guild, state) -> tuple:
+    """Back-compat wrapper: sync all 5 rules."""
+    return await sync_automod_rules(guild, state)
+
+
+async def delete_automod_rules(guild, state) -> tuple:
+    """Delete all 🪄 AutoMod rules (the 4 content rules, the profile
+    rule, and any legacy "🪄 Filter" rule). Languages + allowlist are
+    kept, so /automod setup brings them straight back."""
     cfg = automod_state(state)
     try:
         rules = await guild.fetch_automod_rules()
     except discord.DiscordException:
         return False, "Couldn't read the server's AutoMod rules. Try again."
-    rule = None
-    rid = cfg.get("rule_id")
-    if rid:
-        rule = next((r for r in rules if int(getattr(r, "id", -1)) == int(rid)), None)
-    if rule is None:
-        rule = find_automod_rule(rules)
-    if rule is None:
-        cfg["rule_id"] = None
+    found = find_automod_rules(rules)
+    legacy = find_automod_rule(rules, AUTOMOD_RULE_NAME)
+    if legacy is not None:
+        found["legacy"] = legacy
+    if not found:
+        cfg["rule_ids"] = {key: None for key in AUTOMOD_RULES}
         save_state(guild.id, state)
-        return False, "No 🪄 Filter rule to delete — AutoMod isn't set up in this server."
-    try:
-        await rule.delete(reason="🪄 Filter removed")
-    except discord.Forbidden:
-        return False, "Give 🪄 the **Manage Server** permission first."
-    except discord.DiscordException as e:
-        return False, f"Couldn't delete the rule ({e})."
-    cfg["rule_id"] = None
+        return False, "No 🪄 AutoMod rules to delete — AutoMod isn't set up in this server."
+    deleted = 0
+    for key, rule in found.items():
+        try:
+            await rule.delete(reason="🪄 AutoMod removed")
+            deleted += 1
+        except discord.Forbidden:
+            return False, "Give 🪄 the **Manage Server** permission first."
+        except discord.DiscordException as e:
+            return False, f"Couldn't delete the rules ({e})."
+        if key in cfg["rule_ids"]:
+            cfg["rule_ids"][key] = None
+    cfg.pop("legacy_rule_id", None)
     save_state(guild.id, state)
-    return True, "🪄 Filter rule deleted — AutoMod is off. Your languages and allowlist are kept."
+    return True, (f"{deleted} 🪄 AutoMod rule(s) deleted — AutoMod is off. "
+                  "Your languages and allowlist are kept.")
 
 
-async def _automod_resync_after_change(guild, state) -> str:
-    """After a language/allowlist change: if the rule exists, push the
-    change to Discord now. Returns text to append to the reply."""
+async def delete_automod_rule(guild, state) -> tuple:
+    """Back-compat wrapper: delete all 🪄 rules."""
+    return await delete_automod_rules(guild, state)
+
+
+async def _automod_resync_after_change(guild, state, *, include_instant=False) -> str:
+    """After a language/allowlist change: if any rule exists, push the
+    change to Discord now. Language changes skip the Instant Term
+    rule (its list never changes); allowlist changes include it,
+    since the allowlist is shared by every rule. Returns text to
+    append to the reply."""
     cfg = automod_state(state)
-    if not cfg.get("rule_id"):
+    if not any(cfg["rule_ids"].values()):
         return " — run `/automod setup` to turn the filter on."
-    ok, msg = await sync_automod_rule(guild, state)
-    return " — rule updated." if ok else f" — couldn't update the rule: {msg}"
+    ok, msg = await sync_automod_rules(guild, state, include_instant=include_instant)
+    return " — rules updated." if ok else f" — couldn't update the rules: {msg}"
 
 
 # ---------------------------------------------------------- /automod ------
 
 automod_group = app_commands.Group(
-    name="automod", description="Discord AutoMod setup — 🪄 creates one filter rule")
+    name="automod", description="Discord AutoMod setup — 🪄 creates 4 filter rules + a profile rule")
 
 
-@automod_group.command(name="setup", description="Create (or update) the 🪄 Filter AutoMod rule")
+@automod_group.command(name="setup", description="Create (or update) the 🪄 AutoMod rules (4 content + profile)")
 @_slash_dm_admin()
 async def automod_setup_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
-    ok, msg = await sync_automod_rule(interaction.guild, state)
+    ok, msg = await sync_automod_rules(interaction.guild, state)
     embed = (rnk_success("AutoMod on", msg, user=interaction.user) if ok
              else rnk_error("AutoMod setup failed", msg, user=interaction.user))
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@automod_group.command(name="status", description="Show the AutoMod rule, languages and allowlist")
+@automod_group.command(name="status", description="Show the AutoMod rules, languages and allowlist")
 @_slash_dm_admin()
 async def automod_status_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
@@ -6408,11 +6966,11 @@ async def automod_status_slash(interaction: discord.Interaction):
         user=interaction.user), ephemeral=True)
 
 
-@automod_group.command(name="disable", description="Delete the 🪄 Filter AutoMod rule")
+@automod_group.command(name="disable", description="Delete the 🪄 AutoMod rules")
 @_slash_dm_admin()
 async def automod_disable_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
-    ok, msg = await delete_automod_rule(interaction.guild, state)
+    ok, msg = await delete_automod_rules(interaction.guild, state)
     embed = (rnk_success("AutoMod off", msg, user=interaction.user) if ok
              else rnk_error("AutoMod disable failed", msg, user=interaction.user))
     await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -6424,7 +6982,7 @@ async def automod_languages_slash(interaction: discord.Interaction):
     state = load_state(interaction.guild_id)
     cfg = automod_state(state)
     on = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
-    off = [label for key, (label, _w) in AUTOMOD_LANGUAGES.items()
+    off = [label for key, (label, _s, _p) in AUTOMOD_LANGUAGES.items()
            if key not in cfg["languages"]]
     desc = "On: " + ", ".join(on)
     if off:
@@ -6440,7 +6998,7 @@ async def automod_languages_slash(interaction: discord.Interaction):
     action=[app_commands.Choice(name="add", value="add"),
             app_commands.Choice(name="remove", value="remove")],
     language=[app_commands.Choice(name=label, value=key)
-              for key, (label, _w) in AUTOMOD_LANGUAGES.items()])
+              for key, (label, _s, _p) in AUTOMOD_LANGUAGES.items()])
 @_slash_dm_admin()
 async def automod_language_slash(interaction: discord.Interaction, action: str, language: str):
     state = load_state(interaction.guild_id)
@@ -6475,7 +7033,7 @@ async def automod_prefix(ctx: commands.Context):
 @_prefix_dm_admin()
 async def automod_setup_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
-    ok, msg = await sync_automod_rule(ctx.guild, state)
+    ok, msg = await sync_automod_rules(ctx.guild, state)
     embed = (rnk_success("AutoMod on", msg, user=ctx.author) if ok
              else rnk_error("AutoMod setup failed", msg, user=ctx.author))
     await _prefix_reply(ctx, embed=embed)
@@ -6494,7 +7052,7 @@ async def automod_status_prefix(ctx: commands.Context):
 @_prefix_dm_admin()
 async def automod_disable_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
-    ok, msg = await delete_automod_rule(ctx.guild, state)
+    ok, msg = await delete_automod_rules(ctx.guild, state)
     embed = (rnk_success("AutoMod off", msg, user=ctx.author) if ok
              else rnk_error("AutoMod disable failed", msg, user=ctx.author))
     await _prefix_reply(ctx, embed=embed)
@@ -6506,7 +7064,7 @@ async def automod_languages_prefix(ctx: commands.Context):
     state = load_state(ctx.guild.id)
     cfg = automod_state(state)
     on = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
-    off = [label for key, (label, _w) in AUTOMOD_LANGUAGES.items()
+    off = [label for key, (label, _s, _p) in AUTOMOD_LANGUAGES.items()
            if key not in cfg["languages"]]
     desc = "On: " + ", ".join(on)
     if off:
@@ -6570,7 +7128,7 @@ async def filter_allow_slash(interaction: discord.Interaction, action: str = "ad
             "Allowlist not changed", msg, user=interaction.user), ephemeral=True)
         return
     save_state(interaction.guild_id, state)
-    msg += await _automod_resync_after_change(interaction.guild, state)
+    msg += await _automod_resync_after_change(interaction.guild, state, include_instant=True)
     await interaction.response.send_message(embed=rnk_success(
         "Allowlist updated", msg, user=interaction.user), ephemeral=True)
 
@@ -6616,7 +7174,7 @@ async def filter_allow_prefix(ctx: commands.Context, *, text: str = ""):
             "Allowlist not changed", msg, user=ctx.author))
         return
     save_state(ctx.guild.id, state)
-    msg += await _automod_resync_after_change(ctx.guild, state)
+    msg += await _automod_resync_after_change(ctx.guild, state, include_instant=True)
     await _prefix_reply(ctx, embed=rnk_success("Allowlist updated", msg, user=ctx.author))
 
 
