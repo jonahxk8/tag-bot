@@ -4078,6 +4078,93 @@ def test_automod_combined_keywords_under_discord_limit():
     assert len(keywords) >= 100  # all 12 languages actually contribute
 
 
+def test_automod_slurs_covered_across_languages():
+    """Slurs ARE covered in every language (researched lists) — the
+    filter is meant to catch them. Sample per language, by category."""
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_keywords(cfg)
+    assert "faggot" in keywords and "nigger" in keywords  # en
+    assert "retard" in keywords  # en, disability slur
+    assert "شاذ" in keywords and "خول" in keywords  # ar
+    assert "maricón" in keywords and "bollera" in keywords  # es
+    assert "bicha" in keywords and "veado" in keywords  # pt
+    assert "nègre" in keywords and "pédé" in keywords  # fr
+    assert "neger" in keywords and "schwuchtel" in keywords  # de
+    assert "kanake" in keywords  # de, ethnic slur
+    assert "çingene" in keywords  # tr, ethnic slur
+    assert "пидор" in keywords and "хохол" in keywords  # ru
+    assert "chinki" in keywords and "paki" in keywords  # hi
+    assert "banci" in keywords and "bencong" in keywords  # id
+    assert "ニガー" in keywords and "ホモ" in keywords  # ja
+    assert "짱깨" in keywords and "쪽바리" in keywords  # ko
+
+
+def test_automod_nigga_not_filtered_and_allowlisted():
+    """The one exception: 'nigga' and its common variants are never
+    filtered, and the word is seeded into every guild's allowlist."""
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_keywords(cfg)
+    for variant in ("nigga", "niggas", "niggaz", "niggah"):
+        assert variant not in keywords
+    # Default seed on a fresh guild.
+    assert "nigga" in cfg["allowlist"]
+    assert "nigga" in bot.automod_trigger(cfg).allow_list
+    # Legacy save with an empty allowlist gets seeded once...
+    legacy = {"automod": {"languages": list(bot.AUTOMOD_LANGUAGES),
+                          "allowlist": [], "rule_id": None}}
+    cfg2 = bot.automod_state(legacy)
+    assert "nigga" in cfg2["allowlist"]
+    # ...and if the admin removes it, it stays removed.
+    ok, _ = bot.automod_allow_remove(cfg2, "nigga")
+    assert ok and "nigga" not in cfg2["allowlist"]
+    bot.automod_state(legacy)
+    assert "nigga" not in cfg2["allowlist"]
+
+
+def test_automod_instant_term_categories_present():
+    """Instant-termination coverage: child safety, terror/extremism,
+    violent threats, doxxing, scam/phishing — including cross-language
+    terms. Always on, whatever languages are enabled."""
+    cfg = bot.automod_state(bot.default_state())
+    keywords = bot.automod_keywords(cfg)
+    # Child safety
+    for term in ("child porn", "loli", "lolita", "jailbait",
+                 "groom a minor", "grooming a minor", "児童性虐待",
+                 "幼児性愛者", "ロリータ"):
+        assert term in keywords, term
+    # Terror / extremism
+    for term in ("isis", "al qaeda", "heil hitler", "ネオ・ナチ"):
+        assert term in keywords, term
+    # Violent threats
+    for term in ("shoot up school", "bomb threat", "kill all"):
+        assert term in keywords, term
+    # Doxxing / private info
+    for term in ("dox", "doxx", "ip logger", "address leak"):
+        assert term in keywords, term
+    # Scam / phishing
+    for term in ("free nitro", "discord-verify", "discord-login",
+                 "grabify.link", "iplogger.org", "steamcommunlty"):
+        assert term in keywords, term
+    # Instant terms survive with languages turned off.
+    for lang in list(cfg["languages"])[:-1]:
+        bot.automod_remove_language(cfg, lang)
+    assert cfg["languages"] == ["ko"]
+    assert all(t in bot.automod_keywords(cfg)
+               for t in bot.AUTOMOD_INSTANT_TERMS)
+    # Caps: Discord allows 1000 keywords, 60 chars each.
+    assert len(keywords) <= bot.AUTOMOD_KEYWORD_LIMIT
+    assert all(len(w) <= bot.AUTOMOD_WORD_MAX_LEN for w in keywords)
+
+
+def test_automod_allowlist_capped_at_discord_limit():
+    """KEYWORD rules allow at most 100 allow_list entries (Discord docs)."""
+    cfg = bot.automod_state(bot.default_state())
+    cfg["allowlist"] = [f"word{i}" for i in range(bot.AUTOMOD_ALLOWLIST_LIMIT)]
+    ok, msg = bot.automod_allow_add(cfg, "one more")
+    assert not ok and "100" in msg
+    assert len(cfg["allowlist"]) == bot.AUTOMOD_ALLOWLIST_LIMIT
+
+
 def test_automod_language_add_remove():
     cfg = bot.automod_state(bot.default_state())
     ok, _ = bot.automod_remove_language(cfg, "French")
@@ -4107,8 +4194,9 @@ def test_automod_cannot_remove_last_language():
 
 def test_automod_allowlist_add_remove_list():
     cfg = bot.automod_state(bot.default_state())
+    assert cfg["allowlist"] == ["nigga"]  # default seed, never filtered
     ok, _ = bot.automod_allow_add(cfg, "  Hell  ")
-    assert ok and cfg["allowlist"] == ["hell"]
+    assert ok and cfg["allowlist"] == ["nigga", "hell"]
     ok, _ = bot.automod_allow_add(cfg, "HELL")
     assert not ok  # duplicate, case-insensitive
     ok, msg = bot.automod_allow_add(cfg, "x" * 61)
@@ -4116,7 +4204,7 @@ def test_automod_allowlist_add_remove_list():
     ok, _ = bot.automod_allow_add(cfg, "")
     assert not ok
     ok, _ = bot.automod_allow_remove(cfg, "hell")
-    assert ok and cfg["allowlist"] == []
+    assert ok and cfg["allowlist"] == ["nigga"]
     ok, _ = bot.automod_allow_remove(cfg, "hell")
     assert not ok
 
@@ -4127,7 +4215,7 @@ def test_automod_trigger_and_actions():
     trigger = bot.automod_trigger(cfg)
     assert trigger.type == discord.AutoModRuleTriggerType.keyword
     assert trigger.keyword_filter == bot.automod_keywords(cfg)
-    assert trigger.allow_list == ["hell"]
+    assert trigger.allow_list == ["nigga", "hell"]
     actions = bot.automod_actions()
     assert len(actions) == 1
     assert actions[0].type == discord.AutoModRuleActionType.block_message
@@ -4148,7 +4236,7 @@ def test_automod_status_lines():
     lines = bot.automod_status_lines(types.SimpleNamespace(id=1), state)
     assert any("not set up" in line for line in lines)
     assert any("Languages on (12/12)" in line for line in lines)
-    assert any("Allowed words: none" in line for line in lines)
+    assert any("`nigga`" in line for line in lines)  # default allowlist seed
     cfg = bot.automod_state(state)
     cfg["rule_id"] = 99
     bot.automod_allow_add(cfg, "hell")
@@ -4256,7 +4344,7 @@ def test_automod_disable_deletes_rule_and_keeps_settings():
     assert ok and "deleted" in msg
     assert rule.deleted is True
     assert bot.automod_state(state)["rule_id"] is None
-    assert bot.automod_state(state)["allowlist"] == ["hell"]  # kept
+    assert bot.automod_state(state)["allowlist"] == ["nigga", "hell"]  # kept
 
 
 def test_automod_disable_with_no_rule():

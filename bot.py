@@ -1356,64 +1356,156 @@ def dm_state(state: dict) -> dict:
 
 AUTOMOD_RULE_NAME = "🪄 Filter"
 AUTOMOD_KEYWORD_LIMIT = 1000  # Discord max keywords per custom-keyword rule
+AUTOMOD_ALLOWLIST_LIMIT = 100  # Discord max allow_list entries on a KEYWORD rule
 AUTOMOD_WORD_MAX_LEN = 60     # Discord max length per keyword
 
 # key -> (label, [terms]). Keys are the slash-choice values; labels are
 # what users see. Terms are the most common slurs / profanity /
-# harassment words for that language — this is a blocklist for a
-# moderation filter, nothing here is aimed at anyone.
+# harassment words for that language, researched from public
+# multilingual moderation lists (readme-SVG/Banned-words per-language
+# files, LDNOOBW, Spot's banned-words list, and a dialect-by-dialect
+# Arabic profanity guide) — this is a blocklist for a moderation
+# filter, nothing here is aimed at anyone. Ambiguous or ordinary words
+# were left out (e.g. Turkish "am", French "bite", Portuguese "pau").
+# One word is deliberately NOT in any list and is allowlisted by
+# default instead (see AUTOMOD_DEFAULT_ALLOWLIST below).
 AUTOMOD_LANGUAGES = {
     "en": ("English", [
         "fuck", "shit", "bitch", "bastard", "cunt", "whore", "slut",
-        "dick", "pussy", "asshole", "motherfucker", "faggot", "nigger",
-        "retard", "kill yourself",
+        "dick", "pussy", "asshole", "motherfucker", "kill yourself",
+        "faggot", "fag", "nigger", "retard", "retarded", "dyke",
+        "chink", "spic", "kike", "kyke", "coon", "gook", "wetback",
+        "beaner", "towelhead", "raghead", "tranny", "shemale",
+        "sandnigger", "honky", "spaz", "jigaboo", "heeb",
     ]),
     "ar": ("Arabic", [
         "شرموطة", "قحبة", "عاهرة", "كلب", "ابن الكلب", "حمار", "غبي",
         "أحمق", "خرا", "زب", "كس", "يلعن", "ابن الشرموطة", "وسخ",
+        "ابن حرام", "ابن زنا", "اخرس", "انقلع", "بزاز", "طيز", "نيك",
+        "متناك", "متناكة", "عرص", "خول", "لوطي", "شاذ", "سحاقية",
+        "كس امك", "ابن اللبوة", "ابن المتناكة", "ابن القحبة",
+        "ابن العاهرة", "ايري فيك", "الله يلعنك", "يخرب بيتك",
+        "يلعن أبوك", "يلعن شكلك", "زبالة", "حقير", "قواد", "ديوث",
+        "مخنث", "خنيث", "منيك", "مص ايري", "قذر", "قرف",
     ]),
     "es": ("Spanish", [
         "puta", "puto", "mierda", "cabrón", "joder", "coño", "gilipollas",
         "imbécil", "hijo de puta", "pendejo", "verga", "chinga", "culero",
-        "maldito",
+        "maldito", "bollera", "marica", "maricón", "mariconazo", "joto",
+        "travesti", "hija de puta", "hijoputa", "perra", "zorra",
+        "ramera", "pinche", "ojete", "idiota", "estúpido", "chingar",
+        "cojones", "culo", "concha", "concha de tu madre", "follar",
+        "chinga tu madre", "carajo", "cabrones",
     ]),
     "pt": ("Portuguese", [
         "merda", "porra", "caralho", "puta", "filho da puta", "cacete",
         "bosta", "foda-se", "desgraça", "idiota", "otário", "cu",
+        "bicha", "paneleiro", "veado", "viado", "puta que pariu",
+        "puta que te pariu", "vai tomar no cu", "vai-te foder", "foder",
+        "boceta", "cona", "xana", "vadia", "sacanagem", "corno",
+        "biscate", "cabrao", "chochota", "esporra", "queca", "cagar",
     ]),
     "fr": ("French", [
-        "merde", "putain", "con", "connard", "salope", "bordel", "enculé",
-        "fils de pute", "bite", "cul", "chier", "connasse",
+        "merde", "putain", "connard", "salope", "bordel", "enculé",
+        "fils de pute", "cul", "chier", "connasse",
+        "gouine", "pédé", "pédale", "tapette", "nègre", "negro",
+        "nique ta mère", "nique ta race", "va te faire foutre",
+        "ferme ta gueule", "ta gueule", "salaud", "pute",
+        "fille de pute", "enculée", "enfoiré", "couilles", "chatte",
+        "branleur", "merdeux", "pouffiasse", "conne", "bâtard",
+        "emmerder", "trou du cul", "baiser", "foutre",
     ]),
     "de": ("German", [
         "Scheiße", "Scheisse", "Arschloch", "Wichser", "Hurensohn", "Fotze",
         "Schlampe", "Dreck", "Idiot", "Schwanz", "Miststück", "Bastard",
+        "arsch", "fick", "ficken", "hure", "nutte", "schwuchtel",
+        "neger", "nigger", "kanake", "pimmel", "muschi", "kacke",
+        "wichsen", "arschficker", "dödel", "flittchen", "hackfresse",
+        "bratze",
     ]),
     "tr": ("Turkish", [
         "amk", "siktir", "orospu", "piç", "salak", "gerizekalı", "yarrak",
         "göt", "bok", "şerefsiz", "aptal", "kahpe", "amına koyayım",
+        "amcık", "sik", "sikmek", "taşak", "kaltak", "götveren",
+        "saksocu", "otuz birci", "çingene", "sıçmak",
     ]),
     "ru": ("Russian", [
-        "блядь", "сука", "хуй", "пизда", "ебать", "мудак", "пидор",
-        "говно", "дебил", "ублюдок", "нахуй", "чёрт",
+        "блядь", "сука", "хуй", "пизда", "ебать", "мудак",
+        "говно", "ублюдок", "нахуй", "чёрт",
+        "пидор", "дебил", "пидорас", "чмо", "хохол", "чурка", "жид",
+        "хач", "негр", "педик", "даун", "гандон",
     ]),
     "hi": ("Hindi", [
         "madarchod", "behenchod", "chutiya", "saala", "harami", "kutta",
         "gandu", "randi", "bakchod", "chut", "lund", "bhenchod",
+        "bhosad", "bhosadi ke", "chinki", "paki", "hijra", "hijda",
+        "kanjar", "bhangi", "kamine", "kaminey", "lodu", "loda",
+        "jhant", "tatti", "suar", "teri maa ki chut", "maa ki chut",
+        "madar chod", "bhadva", "gaand", "chodu", "saali randi",
+        "kutte ki aulad", "najayaz", "tharki", "choot",
     ]),
     "id": ("Indonesian", [
         "anjing", "bangsat", "kontol", "memek", "tolol", "goblok",
         "bajingan", "brengsek", "kampret", "sialan", "bodoh", "jancok",
+        "anjay", "anjim", "anjir", "asu", "banci", "bencong", "bego",
+        "jancuk", "jalang", "lonte", "sundal", "perek", "monyet",
+        "kunyuk", "tai", "taik", "sampah", "dungu", "haram jadah",
+        "jembut", "peju", "ngentot", "ngocok", "pantat", "babi",
+        "bejad", "kampungan", "burit", "cemen",
     ]),
     "ja": ("Japanese", [
         "くそ", "バカ", "死ね", "クソ", "ちくしょう", "アホ", "糞", "馬鹿",
         "てめえ", "ふざけるな", "くたばれ", "しね",
+        "ニガー", "ホモ", "オカマ", "ちんこ", "まんこ", "ビッチ",
+        "ファック", "変態", "デブ", "やりまん",
     ]),
     "ko": ("Korean", [
         "씨발", "개새끼", "병신", "좆", "미친", "바보", "죽어", "닥쳐",
         "염병", "시발", "개년", "멍청이",
+        "개자식", "개좆", "계집년", "고자", "니기미", "또라이",
+        "미친새끼", "씨발놈", "씹새끼", "창녀", "짱깨", "쪽바리",
+        "후레아들", "좆만", "죽일년", "종간나", "잡년", "애자",
+        "쌍놈", "개차반",
     ]),
 }
+
+# Instant-termination coverage — always on, regardless of which
+# languages are enabled. These are the categories that get a Discord
+# server terminated outright, taken from the Dec 8 termination-words
+# list and Spot's banned-words list (same source, same terms):
+# child safety, violent threats / terror / extremism, doxxing and
+# private-info sharing, and scam / phishing. No slurs in here.
+AUTOMOD_INSTANT_TERMS = [
+    # Child safety
+    "cp", "child porn", "lolicon", "shota", "loli", "jailbait",
+    "minor sex", "underage sex", "groom a minor", "grooming a minor",
+    "groom minor", "send pics dont tell",
+    "13 sex", "14 sex", "15 sex", "16 sex",
+    # Violent threats / terror / extremism
+    "shoot up school", "bomb threat", "kill all", "isis", "al qaeda",
+    "heil hitler", "nazi", "white power", "swat",
+    "kys", "go kill yourself",
+    # Doxxing / private personal information
+    "dox", "doxx", "ip logger", "grabify", "address leak",
+    "ip grabber", "your ip is",
+    # Scam / phishing — fake freebies, fake verify/login, fake domains
+    "free nitro", "nitro gift", "nitro giveaway", "free steam",
+    "crypto giveaway", "double your money", "dm me for free",
+    "claim your prize", "you won", "free robux", "free vbucks",
+    "steam gift card", "accidentally reported", "verify your account",
+    "click the link to claim",
+    "児童性虐待", "幼児性愛者", "ロリ", "ロリータ", "lolita", "ネオ・ナチ",
+    "discorcl", "disord", "discord-gift", "discord-nitro",
+    "discord-nitro-free", "get-nitro", "steamcommunlty",
+    "stemcommunity", "steamgift", "steam-nitro", "discord-verify",
+    "discord-login", "discord-support", "iplogger", "iplogger.org",
+    "grabify.link",
+]
+
+# Words that are allowed by default in every guild — seeded into a
+# fresh allowlist once (see automod_state). Removing one with
+# /filter allow remove is respected and never re-seeded.
+AUTOMOD_DEFAULT_ALLOWLIST = ["nigga"]
 
 
 def automod_state(state: dict) -> dict:
@@ -1438,16 +1530,28 @@ def automod_state(state: dict) -> dict:
         word = str(word).strip().lower()
         if word and word not in seen:
             seen.append(word)
-    cfg["allowlist"] = seen[:AUTOMOD_KEYWORD_LIMIT]
+    cfg["allowlist"] = seen[:AUTOMOD_ALLOWLIST_LIMIT]
+    if not cfg.get("allow_seeded"):
+        # First time this guild's automod state loads: seed the default
+        # allowlist once. A word removed later stays removed — the flag
+        # stops it coming back.
+        for word in AUTOMOD_DEFAULT_ALLOWLIST:
+            if word not in cfg["allowlist"]:
+                cfg["allowlist"].append(word)
+        cfg["allow_seeded"] = True
     if "rule_id" not in cfg:
         cfg["rule_id"] = None
     return cfg
 
 
 def automod_keywords(cfg: dict) -> list:
-    """Combined keyword list for the enabled languages, de-duplicated,
-    capped at Discord's per-rule limit."""
+    """Combined keyword list: instant-termination terms (always on)
+    plus the enabled languages, de-duplicated, capped at Discord's
+    per-rule limit."""
     seen = []
+    for word in AUTOMOD_INSTANT_TERMS:
+        if word not in seen:
+            seen.append(word)
     for lang in automod_state({"automod": cfg})["languages"]:
         for word in AUTOMOD_LANGUAGES[lang][1]:
             if word not in seen:
@@ -1509,6 +1613,9 @@ def automod_allow_add(cfg: dict, word) -> tuple:
     allow = automod_state({"automod": cfg})["allowlist"]
     if word in allow:
         return False, f"`{word}` is already allowed."
+    if len(allow) >= AUTOMOD_ALLOWLIST_LIMIT:
+        return False, ("Allowlist is full — Discord allows "
+                       f"{AUTOMOD_ALLOWLIST_LIMIT} allowed words per rule.")
     allow.append(word)
     cfg["allowlist"] = allow
     return True, f"`{word}` is allowed now — it won't trigger the filter."
@@ -1559,7 +1666,8 @@ def automod_status_lines(guild, state) -> list:
         lines.append(f"Rule: not set up — run `/automod setup`")
     labels = [AUTOMOD_LANGUAGES[lang][0] for lang in cfg["languages"]]
     lines.append(f"Languages on ({len(labels)}/12): " + ", ".join(labels))
-    lines.append(f"Keywords: {len(automod_keywords(cfg))} across those languages")
+    lines.append(f"Keywords: {len(automod_keywords(cfg))} "
+                 f"({len(AUTOMOD_INSTANT_TERMS)} instant-term + languages)")
     allow = cfg["allowlist"]
     lines.append("Allowed words: " + (", ".join(f"`{w}`" for w in allow)
                                       if allow else "none"))
@@ -1593,11 +1701,12 @@ def default_state() -> dict:
         "network_invite_on": True,   # /network invite on/off (default on) — welcome DMs include the partner invite line
         "network_message": None,     # custom network message, or None = default ("Join our partner server {partner} here: {invite}")
         # AutoMod ("🪄 Filter" rule, Block Message): all 12 languages on
-        # by default, allowlist empty, no rule created yet.
+        # by default, default allowlist seeded, no rule created yet.
         "automod": {
             "rule_id": None,                      # Discord rule ID, or None = not set up
             "languages": list(AUTOMOD_LANGUAGES),  # enabled language keys
-            "allowlist": [],                      # words that never trigger the filter
+            "allowlist": list(AUTOMOD_DEFAULT_ALLOWLIST),  # words that never trigger the filter
+            "allow_seeded": True,                 # default allowlist already applied
         },
         "announce_channel_id": None,  # where network posts go, or None
         # Custom join DMs
