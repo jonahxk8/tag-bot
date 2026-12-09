@@ -3929,10 +3929,11 @@ class NetworkSetupView(_AuthorizedView):
 
 class AutopingPanelView(_AuthorizedView):
     """Live autoping control panel (AutoPing-style): Set channel,
-    Set message, Enable, Disable, Test. Every press refreshes the
-    panel embed so it always shows the current status. No timeout —
-    the panel stays live until the bot restarts. Only the bot owner
-    or the server owner can press anything (base-class check)."""
+    Remove channel, Set message, Enable, Disable, Test. Every press
+    refreshes the panel embed so it always shows the current status.
+    No timeout — the panel stays live until the bot restarts. Only
+    the bot owner or the server owner can press anything (base-class
+    check)."""
     def __init__(self, guild):
         super().__init__(timeout=None)
         self.guild = guild
@@ -3942,6 +3943,12 @@ class AutopingPanelView(_AuthorizedView):
             custom_id="autoping_panel_channel")
         sel.callback = self._on_pick_channel
         self.add_item(sel)
+        remove_sel = discord.ui.ChannelSelect(
+            placeholder="Remove channel — pick one to remove",
+            channel_types=[discord.ChannelType.text],
+            custom_id="autoping_panel_remove_channel")
+        remove_sel.callback = self._on_remove_channel
+        self.add_item(remove_sel)
 
     def _panel_embed(self, user):
         return build_autoping_panel_embed(self.guild, load_state(self.guild.id), user=user)
@@ -3967,6 +3974,30 @@ class AutopingPanelView(_AuthorizedView):
         await send_log(self._guild(interaction), state, "Autoping set",
                        f"New members will be pinged in {channel.mention}.",
                        actor=interaction.user,
+                       channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
+        await self._refresh(interaction)
+
+    async def _on_remove_channel(self, interaction: discord.Interaction):
+        channel = self._channel_select_values(interaction)
+        if channel is None:
+            return
+        gid = self._guild_id(interaction)
+        state = load_state(gid)
+        cfg = autoping_state(state)
+        if not autoping_remove_channel(cfg, channel.id):
+            await interaction.response.send_message(embed=rnk_error(
+                "Not set", f"{channel.mention} isn't an autoping channel.",
+                user=interaction.user), ephemeral=True)
+            return
+        save_state(gid, state)
+        remaining = autoping_channel_ids(cfg)
+        desc = f"Removed {channel.mention}."
+        if not remaining:
+            desc += " No channels left — autoping is off now."
+        else:
+            desc += " Still pinging in " + ", ".join(f"<#{i}>" for i in remaining) + "."
+        await send_log(self._guild(interaction), state, "Autoping channel removed",
+                       desc, actor=interaction.user,
                        channel_id=_dm_log_channel_id(state) or state.get("log_channel_id"))
         await self._refresh(interaction)
 

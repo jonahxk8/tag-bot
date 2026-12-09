@@ -3014,8 +3014,9 @@ def test_autoping_panel_view_buttons_and_auth():
     guild = _fake_autoping_guild(channel)
     view = bot.AutopingPanelView(guild)
     selects = [c for c in view.children if isinstance(c, discord.ui.ChannelSelect)]
-    assert len(selects) == 1
+    assert len(selects) == 2
     assert "Set channel" in (selects[0].placeholder or "")
+    assert "Remove channel" in (selects[1].placeholder or "")
     buttons = [c.label for c in view.children if isinstance(c, discord.ui.Button)]
     assert buttons == ["Set message", "Enable", "Disable", "Test"]
     it_ok = _fake_interaction(OWNER, 111)
@@ -3132,6 +3133,64 @@ def test_autoping_panel_channel_select_rejects_third(tmp_path, monkeypatch):
     assert len(it.response.sent) == 1
     _, kwargs = it.response.sent[0]
     assert "Already 2 channels" in kwargs["embed"].title
+
+
+def _panel_remove_select(view):
+    import discord
+    return next(c for c in view.children
+                if isinstance(c, discord.ui.ChannelSelect)
+                and c.custom_id == "autoping_panel_remove_channel")
+
+
+def test_autoping_panel_remove_select_removes_one_of_two(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    guild = _fake_autoping_guild(ch1, extra=[ch2])
+    bot.save_state(111, _state_with_autoping(channel_ids=[10, 20]))
+    view = bot.AutopingPanelView(guild)
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["10"])
+    asyncio.run(_panel_remove_select(view).callback(it))
+    cfg = bot.autoping_state(bot.load_state(111))
+    assert cfg["channel_ids"] == [20] and cfg["enabled"] is True
+    assert len(it.response.edited) == 1
+    assert "Autoping: on" in it.response.edited[0][1]["embed"].description
+    assert "Channels: #gws" in it.response.edited[0][1]["embed"].description
+
+
+def test_autoping_panel_remove_select_last_turns_off(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    channel = _fake_autoping_channel()
+    guild = _fake_autoping_guild(channel)
+    bot.save_state(111, _state_with_autoping())  # only channel 10, on
+    view = bot.AutopingPanelView(guild)
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["10"])
+    asyncio.run(_panel_remove_select(view).callback(it))
+    cfg = bot.autoping_state(bot.load_state(111))
+    assert cfg["channel_ids"] == [] and cfg["enabled"] is False
+    assert "Autoping: off" in it.response.edited[0][1]["embed"].description
+
+
+def test_autoping_panel_remove_select_not_set_errors(tmp_path, monkeypatch):
+    import asyncio
+    monkeypatch.setattr(bot, "DATA_DIR", tmp_path)
+    ch1 = _fake_autoping_channel(10)
+    ch2 = _fake_autoping_channel(20)
+    ch3 = _fake_autoping_channel(30)
+    guild = _fake_autoping_guild(ch1, extra=[ch2, ch3])
+    bot.save_state(111, _state_with_autoping(channel_ids=[10, 20]))
+    view = bot.AutopingPanelView(guild)
+    it = _fake_panel_interaction(guild, _fake_panel_user(OWNER), values=["30"])
+    asyncio.run(_panel_remove_select(view).callback(it))
+    cfg = bot.autoping_state(bot.load_state(111))
+    assert cfg["channel_ids"] == [10, 20] and cfg["enabled"] is True
+    assert len(it.response.edited) == 0
+    assert len(it.response.sent) == 1
+    _, kwargs = it.response.sent[0]
+    assert kwargs.get("ephemeral") is True
+    assert "isn't an autoping channel" in kwargs["embed"].description
 
 
 def test_autoping_panel_test_button_sends_ping(tmp_path, monkeypatch):
